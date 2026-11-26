@@ -240,9 +240,22 @@ def split_fleet_events(
         ref = _reference(event)
 
         if event_type == "faa_sdr":
-            # sdrs_service pre-classifies against the §6.2 schedule.
+            # Pre-classified against the §6.2 schedule by the producer —
+            # ingest_sdrs.py from the FAA's own precaution/nature codes, or
+            # sdrs_service from the narrative.
+            #
+            # `is None` rather than `or`: 0.0 is falsy, and it is a REAL
+            # severity meaning the FAA recorded precaution code K (NONE) — no
+            # operational consequence. That is 88% of all reports. Collapsing
+            # it to SDR_UNSCHEDULED_LANDING would charge 5 points for every
+            # routine finding and pin half the fleet at the 30-point cap,
+            # which is the inflation the coded mapping exists to avoid.
+            raw_severity = event.get("sdr_severity")
             sdrs.append(RiskEvent(
-                severity=float(event.get("sdr_severity") or Severity.SDR_UNSCHEDULED_LANDING),
+                severity=float(
+                    Severity.SDR_UNSCHEDULED_LANDING
+                    if raw_severity is None else raw_severity
+                ),
                 event_date=date,
                 event_type="faa_sdr",
                 source="SDRS",
