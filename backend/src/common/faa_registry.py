@@ -100,6 +100,24 @@ class MasterRecord:
     last_action_date: Optional[date]      # LAST ACTION DATE
     year_manufactured: Optional[int]
 
+    #: TYPE REGISTRANT — the registrant's legal form, which is what separates
+    #: direct operator ownership from a single-purpose LLC or a co-ownership.
+    #: FAA codes: 1 individual, 2 partnership, 3 corporation, 4 co-owned,
+    #: 5 government, 7 LLC, 8 non-citizen corporation, 9 non-citizen co-owned.
+    type_registrant: str = ""
+
+    #: STATUS CODE. 'V' is a valid registration; anything else (T-cert, sale
+    #: reported, pending cancellation) is a title question, not a clean record.
+    status_code: str = ""
+
+    #: EXPIRATION DATE. Registration now expires and must be renewed, so an
+    #: imminent expiry is an availability risk the certificate does not control.
+    expiration_date: Optional[date] = None
+
+    #: FRACT OWNER — 'Y' when the aircraft is in a fractional programme.
+    #: Authoritative where our own fractional_owner column was 0% populated.
+    fractional_owner: bool = False
+
 
 @dataclass
 class DocIndexRecord:
@@ -282,7 +300,22 @@ def parse_master(blob: bytes) -> Iterator[MasterRecord]:
                 _first(record, "CERT ISSUE DATE", "CERTIFICATE ISSUE DATE")
             ),
             last_action_date=_parse_date(_first(record, "LAST ACTION DATE")),
-            year_manufactured=int(year_raw) if year_raw.isdigit() else None,
+            # MASTER writes 0 for an unknown build year on 989 of our tails.
+            # Treated as absent: a 1-year-old airframe and a 2,026-year-old one
+            # are both wrong, and Mht squares the age.
+            year_manufactured=(
+                int(year_raw) if year_raw.isdigit() and int(year_raw) > 1900 else None
+            ),
+            type_registrant=_clean(
+                _first(record, "TYPE REGISTRANT", "TYPE-REGISTRANT")
+            ),
+            status_code=_clean(_first(record, "STATUS CODE", "STATUS-CODE")).upper(),
+            expiration_date=_parse_date(
+                _first(record, "EXPIRATION DATE", "EXPIRATION-DATE")
+            ),
+            fractional_owner=_clean(
+                _first(record, "FRACT OWNER", "FRACT-OWNER")
+            ).upper() == "Y",
         )
 
 
