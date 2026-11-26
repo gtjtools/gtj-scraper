@@ -90,6 +90,78 @@ _SERIOUS_MARKERS = ("serious", "excursion", "incursion", "gear-up", "gear up")
 _MAJOR_MARKERS = ("turbulence", "depressuriz", "major")
 
 
+def classify_ownership(
+    *,
+    registered_owner: Optional[str] = None,
+    operator_name: Optional[str] = None,
+    faa_type_registrant: Optional[str] = None,
+    faa_status_code: Optional[str] = None,
+    fractional_owner: bool = False,
+) -> Tuple[str, bool]:
+    """
+    Ost band for a tail, from what the FAA register says (§5.2).
+
+    Returns (classification, observed). `observed` is False when the registry
+    told us nothing, and the caller must then leave Ost at its neutral default
+    rather than treat the guess as evidence — `ownership_classification`
+    defaults to "exclusive", the most FAVOURABLE value, so an unobserved
+    default silently reads as verified operator ownership.
+
+    THIS IS THE POLICY LAYER, DELIBERATELY NOT IN THE INGEST
+    --------------------------------------------------------
+    ingest_aircraft_registry_detail.py records TYPE REGISTRANT, STATUS CODE and
+    FRACT OWNER without interpreting them, because the mapping below is a
+    judgement that needs recalibrating as it is tested — and burying it in an
+    ingest would mean re-reading a 196 MB archive to change a threshold.
+
+    ORDER MATTERS: worst finding wins.
+      1. registration at risk   STATUS CODE <> 'V'     title is in question
+      2. co-owned               TYPE REGISTRANT 4 / 9  shared control
+      3. fractional             FRACT OWNER = 'Y'      programme aircraft
+      4. exclusive              owner name matches the operator
+      5. single-purpose entity  everything else observed
+
+    Step 4 is a name comparison, which is weaker evidence than the registry
+    fields above it — hence its position. It uses the same punctuation and
+    corporate-suffix stripping as the ownership report, because 'Flexjet, Llc'
+    and 'FLEXJET LLC' are the same company and a naive compare called 288 tails
+    third-party managed.
+    """
+    status = (faa_status_code or "").strip().upper()
+    registrant = (faa_type_registrant or "").strip()
+
+    if status and status != "V":
+        return "registration_at_risk", True
+    if registrant in {"4", "9"}:
+        return "co_owned", True
+    if fractional_owner:
+        return "fractional", True
+
+    owner = _normalize_company(registered_owner)
+    operator = _normalize_company(operator_name)
+    if owner and operator and (operator in owner or owner in operator):
+        return "exclusive", True
+
+    if owner or registrant:
+        # Registry answered, and it is not the operator holding title.
+        return "single_purpose_entity", True
+
+    return "exclusive", False
+
+
+def _normalize_company(name: Optional[str]) -> str:
+    """Upper-case, strip punctuation and a trailing corporate suffix."""
+    if not name:
+        return ""
+    cleaned = re.sub(r"[^A-Z0-9 ]", "", str(name).upper())
+    cleaned = re.sub(
+        r"\s+(LLC|INC|LTD|CORP|CO|LP|LLP|SA|SRL|COMPANY|TRUST|TRUSTEE)\s*$",
+        "",
+        cleaned,
+    )
+    return cleaned.strip()
+
+
 def classify_accident_severity(event: Dict[str, Any]) -> float:
     """
     Map an NTSB/AIDS event dict onto the §6.1 physical safety schedule.

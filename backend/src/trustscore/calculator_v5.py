@@ -128,6 +128,21 @@ OWNERSHIP_MODIFIERS: Dict[str, float] = {
     "fractional": 0.95,      # fractional ownership program
     "leased": 0.90,          # leased or third-party managed
     "managed": 0.90,
+    # ── Registry-observed bands, from MASTER.txt ──────────────────────────
+    # The five above are caller-asserted. These are derived from what the FAA
+    # register actually says, so an unobserved default can no longer read as
+    # verified exclusive ownership.
+    #: Single-purpose LLC or institutional owner trust. The operator flies it
+    #: but does not hold title, so the owner can pull the aircraft, veto a
+    #: trip, or refuse to fund a weekend AOG part.
+    "single_purpose_entity": 0.88,
+    #: TYPE REGISTRANT 4 or 9 — co-owned. Shared control, and any co-owner can
+    #: object to a charter.
+    "co_owned": 0.78,
+    #: STATUS CODE other than 'V': temporary certificate, sale reported, or a
+    #: registration near expiry. Title itself is in question, which is a
+    #: dispatch risk before it is a safety one.
+    "registration_at_risk": 0.65,
 }
 
 #: §2.1 Score tiers, as (inclusive lower bound, name), highest first.
@@ -823,20 +838,71 @@ def calculate_conduct_health(
 
 # ── §5 Tail Health ───────────────────────────────────────────────────────────
 
+#: §5.1 Mht plateau — the age band at which an airframe is at its best:
+#: past teething faults, not yet accumulating fatigue or parts scarcity.
+MHT_PRIME_START = 5.0
+MHT_PRIME_END = 10.0
+
+#: Teething penalty below the plateau. Small: a new airframe is low-risk, it
+#: just has not finished shaking out early faults.
+MHT_NEW_RATE = 0.0008
+
+#: Decline above the plateau, per year. LINEAR, not quadratic — see below.
+MHT_OLD_RATE = 0.0115
+
+#: Floor for a very old airframe. 0.55, not the previous 0.20: a maintained
+#: 30-year-old business jet on a Part 135 certificate is routine, and a floor
+#: that low asserted it was a near-total risk.
+MHT_FLOOR = 0.55
+
+
 def calculate_maintenance_health(age_years: float) -> float:
     """
-    Mht — piecewise quadratic airframe-age curve (§5.1).
+    Mht — airframe-age curve with a prime-age plateau (§5.1).
 
-        Mht = MAX(0.20, 1.0 - 0.0020 * (Age - 3.5)^2)
+        age < 5      MAX(floor, 1 - 0.0008 * (5 - age)^2)   gentle teething
+        5 <= age <=10            1.00                        prime
+        age > 10     MAX(0.55, 1 - 0.0115 * (age - 10))      linear decline
 
-    Peaks at 1.0 at 3.5 years. New airframes take a small teething penalty
-    (0.975 at age 0); old ones decline toward the 0.20 floor reached at ~23.5
-    years, capturing AOG parts scarcity and subsystem fatigue.
+    WHY THIS REPLACED THE OLD CURVE
+    -------------------------------
+    The previous form was MAX(0.20, 1 - 0.0020*(age-3.5)^2): a single quadratic
+    peaking at 3.5 years and hitting a 0.20 floor at 23.5. Measured against the
+    real fleet once MASTER.txt ages were loaded (c93d019), that put 6,284 of
+    13,096 tails — 48% — at or near the floor, and because Mht carries the 0.65
+    Hts weight it collapsed them wholesale:
 
-    The spec writes this as two branches, but below 3.5 years the quadratic
-    never reaches the floor, so a single clamped expression is equivalent.
+        age 20  Mht 0.456  TrustScore 82.30 (Premier)
+        age 25  Mht 0.200  TrustScore 74.00 (Benchmark)
+        age 45  Mht 0.200  TrustScore 74.00 (Benchmark)
+
+    A spotless 25-year-old airframe scored the same as a 45-year-old one, and
+    about the same as one with a recent accident. For business aviation that is
+    simply wrong: a well-maintained 1998 Citation is ordinary Part 135 equipment,
+    not a near-total risk. Quadratic decay was the root of it — the penalty grew
+    with the square of age and exhausted the range before the fleet's median.
+
+    Three changes:
+      * the peak became a PLATEAU over 5-10 years, so an airframe is not
+        penalised for being 7 instead of 3.5;
+      * decline above the plateau is LINEAR, so each additional year costs the
+        same rather than compounding;
+      * the floor rose 0.20 -> 0.55, reached at ~49 years instead of 23.5.
+
+    Resulting shape: 0.98 at age 0, 1.00 at 5-10, 0.94 at 15, 0.89 at 20,
+    0.77 at 30, 0.60 at 45. Still separates a 2024 hull from a 2008 one, still
+    penalises genuinely ancient airframes, no longer floors half the fleet.
+
+    Mht is a MAINTENANCE-FRESHNESS proxy, not an airworthiness finding. Real
+    defects arrive through Sdrpenalty and Iht, which are evidence; this term
+    only prices the prior that older airframes need more unscheduled work.
     """
-    return max(0.20, 1.0 - 0.0020 * (max(0.0, age_years) - 3.5) ** 2)
+    age = max(0.0, age_years)
+    if age < MHT_PRIME_START:
+        return max(MHT_FLOOR, 1.0 - MHT_NEW_RATE * (MHT_PRIME_START - age) ** 2)
+    if age <= MHT_PRIME_END:
+        return 1.0
+    return max(MHT_FLOOR, 1.0 - MHT_OLD_RATE * (age - MHT_PRIME_END))
 
 
 def calculate_ownership_modifier(classification: str) -> float:

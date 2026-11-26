@@ -78,7 +78,18 @@ def lookup_tail(tail: str) -> Optional[Dict[str, Any]]:
     try:
         row = session.execute(
             text("""
-                SELECT a.tail_number, a.make_model, a.year, a.current_status,
+                SELECT a.tail_number, a.make_model, a.current_status,
+                       -- mfr_year first: it comes from MASTER.txt YEAR MFR and
+                       -- covers 11,782 tails against `year`'s 3,325. 8,464
+                       -- tails have mfr_year and no year, so reading `year`
+                       -- alone left Mht at its neutral default for most of the
+                       -- fleet. Where both exist they agree on all but 5 rows.
+                       COALESCE(a.mfr_year, a.year) AS year,
+                       a.fractional_owner,
+                       a.extra_attributes->>'faa_type_registrant'
+                           AS faa_type_registrant,
+                       a.extra_attributes->>'faa_status_code' AS faa_status_code,
+                       a.registered_owner,
                        o.operator_id, o.name AS operator_name,
                        o.faa_dsgn_code, o.business_started_date
                 FROM gtj.aircraft a
@@ -219,11 +230,22 @@ async def score(tail_raw: str, want_narrative: bool):
         fleet_size=record["fleet_size"],
         fleet_events=events["fleet"],
     )
+    # Ost from the FAA register rather than the "exclusive" default, which is
+    # the most favourable value and was being applied to every tail.
+    ownership, ownership_observed = adapter_v5.classify_ownership(
+        registered_owner=record.get("registered_owner"),
+        operator_name=record.get("operator_name"),
+        faa_type_registrant=record.get("faa_type_registrant"),
+        faa_status_code=record.get("faa_status_code"),
+        fractional_owner=bool(record.get("fractional_owner")),
+    )
     tail_data = adapter_v5.build_tail_data(
         tail_number=tail,
         aircraft_age_years=_age_years(record["year"]),
         same_type_fleet_count=record["same_type_fleet_count"],
         tail_events=events["tail"],
+        ownership_classification=ownership,
+        ownership_observed=ownership_observed,
         # Ttenure and Lientail stay at their neutral defaults — no pipeline.
     )
 
