@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 Score every tail from cached operator terms — minutes, not days.
 
 WHY A SECOND SCRIPT ALONGSIDE score_tail.py
@@ -120,7 +120,14 @@ def load_operator_terms(
                    -- A GREY flight_safety flag means it could not, so §3a
                    -- damped that score; hardcoding True here would overstate
                    -- 76% of the fleet (1,487 of 1,953 latest scores are GREY).
-                   (SELECT t.factors#>>'{risk_audit,flags,flight_safety}'
+                   -- Chained ->> rather than #>>'{{a,b,c}}': this is an
+                   -- f-string (it interpolates the WHERE clause), so a literal
+                   -- brace is a format placeholder and '{{risk_audit,...}}'
+                   -- raised NameError: name 'risk_audit' is not defined.
+                   -- Doubling the braces would work but reads badly; the
+                   -- arrow form has no braces at all.
+                   (SELECT t.factors -> 'risk_audit' -> 'flags'
+                                     ->> 'flight_safety'
                       FROM gtj.trust_scores t
                      WHERE t.operator_id = o.operator_id
                      ORDER BY t.calculated_at DESC LIMIT 1) AS safety_flag
