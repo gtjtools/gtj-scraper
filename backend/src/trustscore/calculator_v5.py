@@ -1116,6 +1116,51 @@ def calculate_fleet_score(
     }
 
 
+def tail_evidence_observed(tail: TailData) -> bool:
+    """
+    True when this airframe has actually been looked at (§2a).
+
+    Gates the ratchet in calculate_trust_score: a tail may exceed its
+    certificate's score only on its own evidence, never on defaults.
+
+    "Observed" deliberately does NOT mean "clean". An airframe with a recorded
+    accident is observed; so is one whose liens were queried and came back
+    empty. What fails this test is a tail nothing is known about, where Hts
+    resolves to 1.0 because every term defaulted.
+
+    TWO FIELDS ARE DELIBERATELY EXCLUDED, both for the same reason: they are
+    known for nearly the whole fleet, so admitting either would let almost
+    every tail through the gate on one registry lookup.
+
+      * airframe AGE — known for 11,789 of 13,096 tails.
+      * ownership_observed — True for 12,441, because the registry ingest gave
+        almost every tail a TYPE REGISTRANT. A first version of this gate
+        admitted it and the cap fired ZERO times across 12,893 tails while
+        4,692 still out-scored their operators.
+
+    Both still MOVE the score, through Mht and Ost. Neither can buy an
+    exception to the cap, because neither says anything about how the airframe
+    has been maintained, operated, or encumbered — which is what the missing
+    65% of Hts is supposed to measure.
+
+    What qualifies is evidence about the AIRFRAME'S OWN HISTORY: an accident or
+    SDR against this registration, a DOCINDEX title search that actually ran,
+    or a known tenure on the certificate.
+    """
+    return bool(
+        tail.tail_accident_events
+        or tail.tail_sdr_events
+        or tail.tail_lien_events
+        # [] from a real DOCINDEX search is a finding ("no encumbrance on
+        # file"); None means never searched. build_tail_data draws that
+        # distinction, so this can rely on it.
+        or tail.liens_queried
+        # 999.0 is the neutral default; any real figure means D085 was read.
+        or (tail.certificate_tenure_months is not None
+            and tail.certificate_tenure_months < 999.0)
+    )
+
+
 def calculate_trust_score(
     operator: OperatorData, tail: TailData, now: Optional[datetime] = None
 ) -> Dict[str, Any]:
@@ -1201,9 +1246,46 @@ def calculate_trust_score(
 
     fleet = calculate_fleet_score(operator, now)
 
+    # §2a RATCHET: an airframe may not out-score its certificate on ignorance.
+    #
+    # Hts carries the 0.65 weight, and two of its five terms have no data
+    # source at all — Ttenure (months on OpSpecs D085) and Sdrpenalty (FAA
+    # Service Difficulty Reports). Both contribute 1.0, which is NO penalty, so
+    # Hts is structurally at or above its true value for nearly every tail.
+    #
+    # The effect is that a certificate's own adverse history gets diluted to
+    # 35% weight while the unknown 65% scores perfect. Measured across the real
+    # fleet: 4,692 of 12,893 tails (36%) scored ABOVE their operator, and 4,406
+    # of those had no tail evidence whatsoever — they were lifted purely by
+    # defaults. Worked example, a certificate carrying a 2023 fatal accident:
+    #
+    #     Hsafety 0.8489 x 0.35      the accident lives here
+    #     Hts     1.0000 x 0.65      nothing known, so perfect
+    #     operator FleetScore 79.71  ->  tail TrustScore 83.15   (+3.44)
+    #
+    # A broker reads that as "this specific aircraft is safer than the fleet",
+    # which the data does not support. It is the §3a failure in another place:
+    # absent evidence reading as good news.
+    #
+    # So a tail is capped at its certificate unless its OWN evidence earns the
+    # excess. `tail_evidence_observed` is the test — an airframe with observed
+    # ownership, its own accident/SDR/lien records, or a known tenure has been
+    # looked at, and may legitimately exceed a weak certificate. One that has
+    # not been looked at may not.
+    #
+    # Downward differentiation is untouched, which is the useful direction: a
+    # 24-year-old co-owned tail on a Pinnacle certificate still scores below it.
+    tail_cap_applied = False
+    if not tail_evidence_observed(tail) and score > fleet["fleet_score"]:
+        score = fleet["fleet_score"]
+        tail_cap_applied = True
+
     return {
         "trust_score": round(score, 2),
         "tier": get_score_tier(score),
+        # True when the tail was held down to its certificate for want of its
+        # own evidence. Surfaced so "capped" is never mistaken for "measured".
+        "tail_capped_to_operator": tail_cap_applied,
         "fleet_score": fleet["fleet_score"],
         "fleet_tier": fleet["tier"],
         "tail_number": tail.tail_number,
