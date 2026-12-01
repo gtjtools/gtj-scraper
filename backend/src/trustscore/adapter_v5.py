@@ -407,24 +407,107 @@ def ucc_filings_to_legal_events(ucc_filings: List[Dict[str, Any]]) -> List[RiskE
     Returns:
         RiskEvents for filings that appear active.
     """
+    # §6.3a A UCC-1 IS NOT A DEFAULT, SO IT NO LONGER SCORES.
+    #
+    # A UCC-1 financing statement records that a secured party has an interest
+    # in collateral. For an aircraft operator that is, overwhelmingly, the bank
+    # or lessor that financed the aeroplane — the paperwork of owning equipment,
+    # not evidence of distress. Every financed hull in the fleet generates one.
+    #
+    # Charging it ELI_ENCUMBRANCE (20 points) therefore penalised operators for
+    # having bought aircraft, and because ELI gates Hconduct it also pushed
+    # legal_title to Flagged on routine bank filings. An operator that leases
+    # its fleet outright would score better than one that financed it.
+    #
+    # What SHOULD enter ELI is a creditor acting because they were not paid:
+    # a mechanic's lien (DOCINDEX conveyance code M), a tax claim (T), or a
+    # verified trade-creditor default. State UCC data carries no such
+    # distinction — it does not say whether the secured party is a bank or an
+    # unpaid MRO — so none of it qualifies.
+    #
+    # The filings are still RETURNED to the caller for the audit trail; they
+    # simply carry no severity. `missing_input_keys` continues to raise the
+    # lien gap, so "no penalty" is not reported as "title verified clear".
     events: List[RiskEvent] = []
     for filing in ucc_filings or []:
         status = str(filing.get("status") or "").lower()
         if any(word in status for word in ("lapsed", "terminated", "released", "resolved", "expired")):
             continue
+        if not _is_scoreable_lien(filing):
+            continue
         events.append(RiskEvent(
             severity=Severity.ELI_ENCUMBRANCE,
             event_date=filing.get("filing_date"),
-            # A state UCC-1 is a financing statement. It records that a secured
-            # party has an interest in collateral — most often an ordinary
-            # equipment loan — and says nothing about a mechanic's or tax lien.
-            # Calling it one put an assertion in the client-facing narrative
-            # that the filing does not support.
-            event_type="ACTIVE_UCC_FINANCING_STATEMENT",
+            event_type="ACTIVE_MECHANICS_OR_TAX_LIEN",
             source="UCC",
             reference=str(filing.get("file_number") or ""),
         ))
     return events
+
+
+#: §6.3a FAA DOCINDEX conveyance codes that represent a creditor acting on
+#: non-payment, as opposed to recording a financing interest.
+#:
+#:   M  mechanic's lien — an MRO or shop filing because an invoice went unpaid
+#:   T  tax lien / claim — a revenue authority asserting a debt
+#:
+#: Deliberately NOT included:
+#:   S/A  security conveyance. The FAA files a bank loan, a lessor's interest
+#:        and a mechanic's lien under this one code, so it cannot distinguish
+#:        them — and the common case by far is ordinary financing.
+#:   CSC  ownership with a security interest. Same reasoning.
+#:   CRT  court document. May or may not be adverse; needs reading, not scoring.
+DISTRESS_LIEN_CODES = frozenset({"M", "T"})
+
+#: Phrases in a filing's own fields that evidence non-payment rather than
+#: financing. Used only when an explicit conveyance code is absent.
+_DISTRESS_PHRASES = (
+    "mechanic", "mechanics lien", "materialman", "artisan",
+    "tax lien", "tax claim", "irs", "state tax", "levy",
+    "judgment", "writ", "garnish", "default",
+)
+
+#: Phrases that positively identify routine financing, which must never score
+#: even if a noisy field also trips a distress phrase.
+_FINANCING_PHRASES = (
+    "security agreement", "security interest", "financing statement",
+    "ucc-1", "ucc1", "chattel mortgage", "aircraft loan", "lease",
+)
+
+
+def _is_scoreable_lien(filing: Dict[str, Any]) -> bool:
+    """
+    True only when a filing evidences non-payment, not financing (§6.3a).
+
+    Order matters: an explicit FAA conveyance code is authoritative, so it is
+    checked first and alone. Only when no code is present does this fall back
+    to reading the filing's text, and there a financing phrase WINS over a
+    distress phrase — "security agreement" alongside the word "default" in a
+    boilerplate clause is a loan, and the expensive mistake is scoring a loan
+    as distress rather than missing a lien that DOCINDEX will catch properly.
+    """
+    code = str(
+        filing.get("conveyance_code")
+        or filing.get("doc_type")
+        or filing.get("lien_type")
+        or ""
+    ).strip().upper()
+    if code:
+        return code in DISTRESS_LIEN_CODES
+
+    blob = " ".join(
+        str(filing.get(key) or "")
+        for key in ("type", "description", "collateral", "secured_party",
+                    "filing_type", "notes")
+    ).lower()
+    if not blob:
+        # Nothing to judge on. Not scored: a filing we cannot classify is not
+        # evidence of distress, and the lien gap flag already reports that
+        # title was not verified.
+        return False
+    if any(phrase in blob for phrase in _FINANCING_PHRASES):
+        return False
+    return any(phrase in blob for phrase in _DISTRESS_PHRASES)
 
 
 #: DOT order types that represent an adverse finding against the operator.

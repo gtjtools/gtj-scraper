@@ -11,7 +11,7 @@ Multiplicative Health Model. Every risk category yields a health multiplier in
 zero and the score to the 50-point floor rather than being averaged away by
 clean categories.
 
-    TrustScore = 50 + 50 * ((0.35 * Hsafety + 0.65 * Hts) * Hconduct * Cs)
+    TrustScore = 50 + 50 * ((0.35 + 0.65 * Hts) * Hsafety * Hconduct * Cs)
     FleetScore = 50 + 50 * (Hos * Cs)        where Hos = Hsafety * Hconduct
 
 Three structural properties follow from the spec (§1.1) and are load-bearing:
@@ -20,9 +20,11 @@ Three structural properties follow from the spec (§1.1) and are load-bearing:
     multiplier is in (0, 1], the formulas cannot mathematically produce a value
     outside that range — the clamp is defence in depth, not the mechanism.
 
-  * Non-compensatory conduct gate. Hconduct multiplies the whole composite, so
-    an insolvent or fraudulent certificate cannot be rescued by a clean
-    airframe.
+  * Non-compensatory safety AND conduct gates. Both Hsafety and Hconduct
+    multiply the whole composite, so an insolvent, fraudulent or unsafe
+    certificate cannot be rescued by a clean airframe. Safety was previously
+    a 0.35-weighted additive term, which capped a total safety collapse at
+    17.5 points — Hsafety = 0.0 still scored 82.50 (§2b).
 
   * Certificate anchoring. All inputs must be resolved against the immutable
     4-character FAA certificate designator, never a marketing DBA (§8). This
@@ -1185,17 +1187,54 @@ def calculate_trust_score(
     recovery_cap = confidence_recovery_cap(operator, now)
     confidence = calculate_confidence_score(operator) * recovery_cap
 
-    blended = (W_SAFETY * safety["h_safety"]) + (W_TAIL * tail_health["h_ts"])
-    composite = blended * conduct["h_conduct"] * confidence
+    # §2b SAFETY IS A GATE, NOT A WEIGHTED TERM.
+    #
+    # The additive form was (0.35*Hsafety + 0.65*Hts) * Hconduct * Cs, which
+    # capped a total safety collapse at 17.5 points: Hsafety = 0.0 against a
+    # clean airframe still scored 82.50 — Premier — for an operator whose
+    # accident record had driven its safety health to zero. A certificate that
+    # cannot keep aircraft intact is not a Premier certificate with a caveat.
+    #
+    # Hsafety now multiplies the whole composite, the same way Hconduct does,
+    # so neither can be averaged away by the other factors:
+    #
+    #     (0.35 + 0.65*Hts) * Hsafety * Hconduct * Cs
+    #
+    # The 0.35/0.65 split is RETAINED on the tail side rather than dropping to
+    # a plain Hsafety*Hts product. Making the airframe a full multiplier would
+    # let age alone outrank a safety record — a spotless certificate flying a
+    # 50-year hull (Hts 0.55) would fall to 77.50, below an operator with a
+    # fatal accident and a new jet. Tail risk stays weighted; safety becomes
+    # non-compensatory.
+    #
+    # Effect at the extremes, clean airframe:
+    #     Hsafety 1.00 -> 100.00   (unchanged)
+    #     Hsafety 0.50 ->  75.00   (was 91.25)
+    #     Hsafety 0.00 ->  50.00   (was 82.50, the floor is now reachable)
+    tail_weighted = W_SAFETY + (W_TAIL * tail_health["h_ts"])
+    composite = (
+        tail_weighted * safety["h_safety"] * conduct["h_conduct"] * confidence
+    )
     score = _clamp_score(SCORE_FLOOR + 50.0 * composite)
+    # Kept for the audit block: callers and the narrative read `blended`, and
+    # it remains the right description of how tail and certificate risk mix.
+    blended = tail_weighted * safety["h_safety"]
 
     # §4.1a circuit breaker, at the composite level, in TWO TIERS.
     #
-    # Zeroing Hsafety is never sufficient on its own: it carries only the 0.35
-    # weight, so Hsafety = 0.0 against a clean airframe (Hts ~0.97) still
-    # scores 81.5 — Premier, for an operator that destroyed an aircraft last
-    # month. The additive blend is the right model for ordinary risk and the
-    # wrong one for a catastrophe, which the rest of the fleet cannot offset.
+    # Still applied AFTER the composite, and still overriding it outright,
+    # even though §2b now gates on Hsafety. Two reasons it is not redundant:
+    #
+    #   * Hsafety decays. A fatal crash drives it down but not to zero, and
+    #     exponential decay lifts it back over months — so the gate alone
+    #     would let a destroyed airframe creep upward with time. Tier 1 pins
+    #     the score at the floor for as long as the event is in window.
+    #   * The gate is multiplicative, so Cs and Hconduct still scale it. A
+    #     catastrophe must not be scalable by anything.
+    #
+    # `score = SCORE_FLOOR` below is a direct assignment, not a factor, which
+    # is what makes it override the entire composite rather than contribute
+    # to it.
     #
     # TIER 1 — this airframe was destroyed or killed someone.
     #   Hard floor. Nothing offsets it, because nothing else is relevant to
@@ -1304,7 +1343,7 @@ def calculate_trust_score(
             "blended_health": blended,
             "composite": composite,
         },
-        "formula": "50 + 50 * ((0.35*Hsafety + 0.65*Hts) * Hconduct * Cs)",
+        "formula": "50 + 50 * ((0.35 + 0.65*Hts) * Hsafety * Hconduct * Cs)",
         "algorithm_version": "5.0",
 
         # ── Backwards-compatible keys ────────────────────────────────────────
