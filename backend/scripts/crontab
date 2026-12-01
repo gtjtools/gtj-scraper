@@ -1,0 +1,173 @@
+# ═════════════════════════════════════════════════════════════════════════════
+# gtjadmin crontab — TrustScore v5.0 data pipeline
+#
+# Apply with:   crontab /home/gtjadmin/gtj-scraper/backend/scripts/crontab
+# Verify with:  crontab -l
+#
+# THE ORDER IS THE DESIGN. Each stage reads what the previous one wrote:
+#
+#   2nd 02:00  fleet snapshot      BEFORE anything mutates gtj.aircraft
+#   2nd 03:00  Part 135 roster     operators + fleet  -> Vf, DBA names
+#   2nd 05:00  FAA registry        mfr_year, owner    -> Mht, Ost
+#   3rd 02:00  NTSB accidents      Orfbase, Iht
+#   4th 02:00  FAA SDRs            Sdrpenalty
+#   4th 04:00  DOT enforcement     ELI
+#   Mon 03:00  D085 OpSpecs        Vf (authorised fleet)
+#   Tue 03:00  tail liens          Lientail
+#   2nd Sun    FAA enforcement     ELI
+#   6th 01:00  OPERATOR rescore    consumes everything above  (~29h)
+#   8th 06:00  TAIL rescore        consumes the operator scores
+#
+# TWO ORDERING RULES THAT ARE NOT OBVIOUS
+#
+#   1. snapshot_fleet runs FIRST, before the roster and registry ingests.
+#      Churn (§3) is a 12-month differential against a baseline, and
+#      gtj.aircraft keeps no history. If the snapshot ran after the Part 135
+#      fleet ingest added ~1,700 aircraft, that month's "churn" would be the
+#      ingest, not the operator. A month not captured cannot be reconstructed.
+#
+#   2. The tail rescore runs 2 days after the operator rescore STARTS, not
+#      after it is scheduled to finish. A tail score anchors to
+#      operators.trust_score via the §2a cap, and the operator pass takes ~29
+#      hours, so the gap covers it with margin. --max-operator-age-days 7 is
+#      the interlock if it overran or failed.
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+# ── 2nd 02:00 — Fleet snapshot ───────────────────────────────────────────────
+# Feeds Churn_Fleet (§3). MUST PRECEDE the ingests below: they write to
+# gtj.aircraft, and a snapshot taken afterwards records their work as operator
+# churn. Cannot be backfilled — a month missed is permanently lost, which is
+# why this is first in the sequence rather than wherever was convenient.
+0 2 2 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/snapshot_fleet.py >> ~/fleet-snapshot.log 2>&1
+
+# ── 2nd 03:00 — FAA Part 135 roster ──────────────────────────────────────────
+# One download, two destinations: (DSGN, name) pairs into
+# gtj.certificate_dbas so a rebrand does not erase history (§8), and one row
+# per AIRCRAFT into gtj.aircraft, which is what Vf counts (§4.1).
+#
+# Additive only. 1,710 of our tails are absent from the roster and 1,503 of
+# those sit under a certificate that IS on it — sold, re-registered, or on
+# another certificate — so absence is never treated as a delete signal.
+0 3 2 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_part135.py >> ~/part135.log 2>&1
+
+# ── 2nd 05:00 — FAA Aircraft Registry ────────────────────────────────────────
+# ReleasableAircraft.zip -> MASTER.txt, feeding three things:
+#   mfr_year                 airframe age        -> Mht (§5.1)
+#   TYPE REGISTRANT / STATUS ownership spectrum  -> Ost (§5.2)
+#   registered_owner         who holds title     -> Ost
+#
+# Before this was loaded, mfr_year covered 3,295 of 13,096 tails and
+# fractional_owner was 0% populated, so Mht and Ost ran on defaults and every
+# tail on a certificate scored identically.
+#
+# Downloaded ONCE and passed to both ingests: 73 MB, single source. Chained on
+# && so a failed download does not run the ingests against a stale or partial
+# file. registry.faa.gov has returned 403 from some networks; if that recurs,
+# fetch by hand and pass the path — both scripts accept one.
+0 5 2 * * cd /home/gtjadmin/gtj-scraper/backend && curl -sSf -m 900 -A "Mozilla/5.0" -o /tmp/ReleasableAircraft.zip "https://registry.faa.gov/database/ReleasableAircraft.zip" >> ~/registry.log 2>&1 && venv/bin/python3 scripts/ingest_aircraft_registry_detail.py /tmp/ReleasableAircraft.zip >> ~/registry.log 2>&1 && venv/bin/python3 scripts/ingest_aircraft_ownership.py /tmp/ReleasableAircraft.zip >> ~/registry.log 2>&1
+
+# ── 3rd 02:00 — NTSB bulk accident export ────────────────────────────────────
+# Feeds Orfbase (§4.1) and Iht (§5.3), and is the CAROL fallback. Not
+# optional: CAROL has returned HTTP 500 on every query for days at a stretch,
+# and without this table an outage leaves the scorer with no accident evidence
+# at all — which §3a must then flag as unassessed rather than clean.
+#
+# Monthly because NTSB publishes monthly AND lags: the file served on
+# 2026-11-30 was dated 2026-11-01. Weekly would re-download 97 MB for nothing.
+0 2 3 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_ntsb_bulk.py >> ~/ntsb-bulk.log 2>&1
+
+# ── 4th 02:00 — FAA Service Difficulty Reports ───────────────────────────────
+# Feeds Sdrpenalty (§5.3) — mechanical defects found and fixed, which is risk
+# that never reaches NTSB because nothing was damaged and nobody was hurt.
+# Before gtj.aircraft_sdrs existed the term contributed 1.0 (no penalty) for
+# all 13,096 aircraft.
+#
+# Current and previous year only. The per-year extracts are immutable once a
+# year closes, and the 5-year decay half-life leaves a 2015 report worth ~12%
+# of its severity today. For deeper history, once, by hand:
+#   venv/bin/python3 scripts/ingest_sdrs.py --years 2015-2026
+0 2 4 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_sdrs.py --years $(date +\%Y) $(( $(date +\%Y) - 1 )) >> ~/sdrs.log 2>&1
+
+# ── 4th 04:00 — DOT enforcement orders ───────────────────────────────────────
+# Feeds ELI via gtj.dot_enforcement_orders. Nothing else refreshes it; an
+# empty table means every operator silently scores as having no DOT
+# violations. Moved from the 1st so it lands with the other monthly ingests
+# and ahead of the rescore.
+0 4 4 * * curl -s -X POST "http://localhost:8000/scoring/dot-ingest" >> ~/dot-ingest.log 2>&1
+
+# ── Mondays 03:00 — D085 OpSpecs ─────────────────────────────────────────────
+# The legally AUTHORISED fleet, which is what §3 means by Vf. Weekly because
+# OpSpecs change on amendment, not on a monthly cycle.
+0 3 * * 1 cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_d085.py >> ~/d085.log 2>&1
+
+# ── Tuesdays 03:00 — Tail liens ──────────────────────────────────────────────
+# Feeds Lientail (§4.2) from the FAA document index. Weekly, and deliberately
+# so: DOCINDEX is a ~180-day rolling window, so a filing missed for a month is
+# still visible, but the window moves and old filings drop out entirely.
+0 3 * * 2 cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_tail_liens.py >> ~/liens.log 2>&1
+
+# ── Second Sunday 01:00 — FAA enforcement actions ────────────────────────────
+# Feeds ELI. The date test is REQUIRED: with both day-of-month and day-of-week
+# set, cron ORs them, so "0 1 8-14 * 0" fires ~11x/month instead of once.
+0 1 8-14 * * [ "$(date +\%a)" = "Sun" ] && curl -s -X POST "http://localhost:8000/scoring/faa-ingest" >> ~/faa-ingest.log 2>&1
+
+# ── 6th 01:00 — OPERATOR rescore ─────────────────────────────────────────────
+# Consumes every ingest above. ~1,950 operators at ~55s each ≈ 29 hours, so it
+# starts two days clear of the last ingest and finishes before the tail pass.
+#
+#   --retry-on-source-error trust_score   a transient 500 is retried rather
+#                                         than persisted as a degraded score
+#   --delay 5                             the 30s default would add ~16h
+#   --resume                              a reboot mid-run skips operators
+#                                         already scored, not start over
+#
+# Scores move in BOTH directions now: safety gates the composite (§2b) so a
+# recent accident costs ~36pt instead of ~9, while routine financing no longer
+# penalises anything (§6.3a).
+0 1 6 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 -u scripts/rescore_all_operators.py --yes --retry-on-source-error trust_score --delay 5 --resume ~/rescore_progress.jsonl >> ~/rescore-operators.log 2>&1
+
+# ── 8th 06:00 — TAIL rescore ─────────────────────────────────────────────────
+# 53 hours after the operator pass starts, clearing its ~29h with margin.
+# Takes SECONDS: it reuses each certificate's cached terms and recomputes only
+# Hts, which is arithmetic over data already local.
+#
+# --max-operator-age-days 7 is the interlock. A tail score anchors to
+# operators.trust_score, so if the operator pass failed or overran, this skips
+# any operator scored more than a week ago rather than anchoring 13,000 tails
+# to stale values.
+0 6 8 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 -u scripts/score_all_tails_fast.py --max-operator-age-days 7 >> ~/rescore-tails.log 2>&1
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# DISABLED
+#
+# batch-verify-by-states — off since 2026-10-29, two reasons:
+#   1. 1,837 operators x ~2m30s = ~76h against a 2h Hatchet execution_timeout,
+#      so it died after ~48 operators with no resume.
+#   2. Entity resolution (§8) was not implemented — lookups were by trade name,
+#      so a rebranded operator returned empty and scored Pinnacle.
+# Reason 2 is now addressed (certificate_dbas + resolve_certificate), but
+# reason 1 stands. rescore_all_operators.py replaces it and has --resume.
+# 0 2 * * 0 curl -s -X POST "http://localhost:8000/scoring/batch-verify-by-states" >> ~/batch-verify.log 2>&1
+#
+#
+# NOT SCHEDULED, and why
+#
+#   ingest_dba_export.py   Needs a MANUAL download. The FAA 14 CFR air
+#                          operator search sits behind explore.dot.gov, which
+#                          returns 403 to automated requests from every host
+#                          tried (Akamai). It supplies certificate ISSUANCE
+#                          DATES, which drive Agecert and therefore Cs — and Cs
+#                          multiplies the whole composite, so this is worth
+#                          re-running by hand each quarter:
+#                            venv/bin/python3 scripts/ingest_dba_export.py ~/DBA.csv
+#
+#   backfill_tail_liens.py One-off historical fill, not a refresh.
+#
+#   score_all_tails.py     Superseded by score_all_tails_fast.py, which reuses
+#                          cached operator terms. The old one queries live
+#                          sources per tail: ~50s each, ~182h for the fleet.
+#
+#   rescore_faa_operators.py  Subset of rescore_all_operators.py.
+# ═════════════════════════════════════════════════════════════════════════════
