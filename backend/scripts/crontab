@@ -10,6 +10,7 @@
 #   2nd 03:00  Part 135 roster     operators + fleet  -> Vf, DBA names
 #   2nd 05:00  FAA registry        mfr_year, owner    -> Mht, Ost
 #   3rd 02:00  NTSB accidents      Orfbase, Iht
+#   3rd 03:00  FAA AIDS incidents  Orfbase/Hsafety, Iht (manual export)
 #   4th 02:00  FAA SDRs            Sdrpenalty
 #   4th 04:00  DOT enforcement     ELI
 #   Mon 03:00  D085 OpSpecs        Vf (authorised fleet)
@@ -76,6 +77,28 @@
 # Monthly because NTSB publishes monthly AND lags: the file served on
 # 2026-11-30 was dated 2026-11-01. Weekly would re-download 97 MB for nothing.
 0 2 3 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_ntsb_bulk.py >> ~/ntsb-bulk.log 2>&1
+
+# ── 3rd 03:00 — FAA AIDS incidents ───────────────────────────────────────────
+# Feeds Orfbase/Hsafety (operator) and Iht/Htailhistory (tail) with events
+# BELOW the NTSB accident threshold — blown tires, ramp strikes, gear
+# collapses. Also backfills gtj.ntsb_incidents attribution: our oper_code is
+# 7.3% populated against AIDS's 98.1% on Part 135, and 1,932 NTSB accidents we
+# hold have no operator code that AIDS can supply.
+#
+# NOT AUTOMATED — and this entry does not pretend otherwise.
+#
+# https://asip.faa.gov/explore/aids/info is an interactive portal with no
+# documented bulk endpoint: the query form is session-driven and an export is
+# emailed/downloaded as numbered parts. So this runs against whatever was last
+# dropped in the staging directory and is a no-op when nothing new has been
+# added. The reminder exists so a stale AIDS table is visible in the log rather
+# than silently scoring as "no incidents".
+#
+# When re-exporting by hand, TICK "Include supporting data from the expanded
+# row section (XLSX only)". Without it an export is the `cases` tab alone —
+# no registration number, no damage code, no narrative — which leaves Gate 1
+# unable to verify the airframe and Gate 4 unable to assign a tier.
+0 3 3 * * cd /home/gtjadmin/gtj-scraper/backend && venv/bin/python3 scripts/ingest_aids.py --source ~/aids-exports >> ~/aids.log 2>&1
 
 # ── 4th 02:00 — FAA Service Difficulty Reports ───────────────────────────────
 # Feeds Sdrpenalty (§5.3) — mechanical defects found and fixed, which is risk
