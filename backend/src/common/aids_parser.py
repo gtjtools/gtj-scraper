@@ -29,19 +29,32 @@ can be attributed to an operator (Operator Code is 98.1% populated on Part 135)
 but never to an airframe. The parser reports which shape it read so the caller
 can tell "the FAA recorded no damage" from "this export omits the column".
 
-COVERAGE, MEASURED ACROSS BOTH
------------------------------
-                         xlsx (1978-2009)   csv (2010-2026)
-    Operator Code             80.1%           98.1% of Part 135
-    NTSB ID                    0.0%           87.2% of Part 135
-    Registration Number      100.0%           absent
-    Aircraft Damage           66.2%           absent
-    Serial Number              0.0%           absent
+COVERAGE, MEASURED ON WHAT IS LOADED (55,278 rows)
+-------------------------------------------------
+                         1978-2009      2010-2026
+    Registration Number     100.0%          98.5%
+    Aircraft Damage          66.2%          96.2%
+    Remarks                  99.9%          98.6%
+    Serial Number             0.1%          98.2%
+    Operator Code            80.1%          19.7%   (98.1% of Part 135)
+    NTSB ID                   0.0%          51.1%   (87.2% of Part 135)
 
-NTSB ID inverts between them: the FAA did not record it before ~2010 and
-records it on 87% of modern Part 135 events. Gate 2 therefore prefers the NTSB
-ID where present and falls back to tail + a 2-day window for the historical
-slice.
+Two of these invert between the windows, and both drive a gate:
+
+  * NTSB ID — the FAA did not record it before ~2010. Gate 2 therefore prefers
+    it where present and falls back to tail + a 2-day window for the archive.
+  * SERIAL NUMBER — 0.1% in the archive, 98.2% in the modern export. An
+    earlier revision of this file stated AIDS serials were simply unavailable
+    and that Gate 1 must always fall back to make/model. That was true of the
+    first export received and is no longer true: the expanded-row export
+    carries them, so Gate 1 verifies an AIDS event on its strongest check.
+    Measured on the loaded data, 264 of 1,927 comparable AIDS events have a
+    serial that DISAGREES with the registry — recycled N-numbers that
+    make/model alone would not have caught.
+
+Operator Code looks worse in the modern window only because that export is not
+Part-135-filtered: 80% of it is Part 91 private flying, which has no
+certificate. On the Part 135 subset it is 98.1%.
 """
 
 from __future__ import annotations
