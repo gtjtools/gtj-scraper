@@ -1010,7 +1010,12 @@ async def full_scoring_flow(
             }
 
         # Determine overall status
-        has_errors = any([ntsb_error, ucc_error, trust_score_error])
+        # Same fallback allowance as the `errors` dict below: a CAROL outage
+        # that the bulk snapshot covered is not an incomplete run. Without this
+        # every operator reports "completed_with_errors" for the duration of an
+        # outage, which is indistinguishable from a real failure.
+        unresolved_ntsb_error = None if ntsb_fallback_used else ntsb_error
+        has_errors = any([unresolved_ntsb_error, ucc_error, trust_score_error])
         overall_status = "completed_with_errors" if has_errors else "completed"
 
         # Combine results
@@ -1023,7 +1028,12 @@ async def full_scoring_flow(
                 "total_incidents": total_incidents,
                 "incidents": ntsb_incidents_dict,
                 "raw_response": ntsb_data,
-                "error": ntsb_error,  # Will be None if successful
+                # Kept RAW on purpose, unlike the `errors` dict below: this
+                # block is the NTSB audit record, and "CAROL was down and we
+                # used the snapshot" is exactly what an auditor needs to see.
+                # `fallback_used` says whether it mattered.
+                "error": ntsb_error,
+                "fallback_used": ntsb_fallback_used,
             },
             # AI Document Analyses (NTSB reports, UCC filings, etc.)
             "document_analyses": document_analyses,
@@ -1039,7 +1049,23 @@ async def full_scoring_flow(
             # Status and errors
             "status": overall_status,
             "errors": {
-                "ntsb": ntsb_error,
+                # Cleared when the bulk snapshot answered.
+                #
+                # ntsb_error is set the moment the CAROL request raises and was
+                # never cleared, so a score computed successfully from
+                # gtj.ntsb_incidents still advertised "ntsb: 500". That is the
+                # same condition line 952 already treats as assessed via
+                # `ntsb_error is None or ntsb_fallback_used`, and the two
+                # disagreeing is the bug: rescore_all_operators reads this dict,
+                # sees a degraded source, demotes the result to ok=false and
+                # queues it for retry. During a full CAROL outage that is every
+                # operator — 1,955 retries of work that had already succeeded.
+                #
+                # When the fallback finds nothing, ntsb_fallback_used stays
+                # False and the error IS still reported. That case is genuinely
+                # unassessed and must keep its GREY flag and confidence
+                # penalty — an outage must never read as a clean record.
+                "ntsb": None if ntsb_fallback_used else ntsb_error,
                 "ucc": ucc_error,
                 "trust_score": trust_score_error,
             },
