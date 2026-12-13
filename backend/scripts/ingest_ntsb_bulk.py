@@ -118,6 +118,18 @@ REGISTRATION_PLACEHOLDERS = frozenset({
 TAIL_MAX = 10
 NTSB_NUMBER_MAX = 20
 
+#: Widths of the P108 attribution columns, matching the migration exactly.
+#: Each is the maximum observed in the 32,111-row NTSB `aircraft` table, so a
+#: value at the limit is real data rather than a guess that happens to fit:
+#:   acft_serial_no  20  'A-AWI-121702-127-R50'
+#:   acft_category    4  'HELI'
+#:   oper_cert_num   11  'BETA AG INC'   (the source puts names in this field)
+#:   oper_code        4  'S4EA'
+SERIAL_MAX = 20
+CATEGORY_MAX = 4
+OPER_CERT_MAX = 11
+OPER_CODE_MAX = 4
+
 #: NTSB event types -> `ntsb_event_type` enum. NOT NULL with no default, so an
 #: unrecognised value has to resolve to something; ACCIDENT is the cautious
 #: choice because it is the graver of the two.
@@ -182,6 +194,18 @@ def _clean(value: Any) -> Optional[str]:
         return None
     text_value = str(value).strip()
     return text_value or None
+
+
+def _trunc(value: Optional[str], limit: int) -> Optional[str]:
+    """
+    Cap a cleaned value at a column width, preserving None.
+
+    _clean returns Optional[str], so slicing its result directly raises
+    TypeError on the ~10% of rows with no serial number. Kept as a helper
+    rather than inlined four times because each caller must handle None the
+    same way, and a missed one only fails partway through a 32,000-row load.
+    """
+    return value[:limit] if value else None
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -313,6 +337,32 @@ def parse(mdb_path: Path, part_135_only: bool = False) -> List[Dict[str, Any]]:
             "far_part": far_part or None,
             "event_type": event_type,
             "ev_type_raw": _clean(event.get("ev_type")),
+
+            # Airframe identity. A tail number does NOT identify an airframe —
+            # the FAA recycles N-numbers, and 148 of 773 fleet-matched
+            # incidents turned out to be a different hull wearing a reused
+            # registration (an 11-fatality Piper scoring against a Citation,
+            # among them). The serial is what makes the match verifiable.
+            #
+            # Truncated to the measured source maximum rather than trusted:
+            # acft_serial_no runs to 20 characters ('A-AWI-121702-127-R50')
+            # and the column is VARCHAR(20), so an outlier would otherwise
+            # abort the batch with StringDataRightTruncation.
+            "serial_number": _trunc(_clean(row.get("acft_serial_no")), SERIAL_MAX),
+            "aircraft_category": _trunc(_clean(row.get("acft_category")), CATEGORY_MAX),
+
+            # Operator attribution. Thin coverage by design of the source, not
+            # of the schema: oper_cert_num is filled on 4.0% of all rows and
+            # 27.2% of Part 135, oper_code on 6.8% / 54.2%. Where present they
+            # prove which certificate held the aircraft on the event date;
+            # where absent the scorer falls back to assuming the current
+            # operator, which is the conservative reading.
+            #
+            # Stored verbatim. oper_cert_num is dirty in the source ('BETA AG
+            # INC' appears in a certificate field), so normalization belongs
+            # with the reader that compares designators, not here.
+            "oper_cert_num": _trunc(_clean(row.get("oper_cert_num")), OPER_CERT_MAX),
+            "oper_code": _trunc(_clean(row.get("oper_code")), OPER_CODE_MAX),
         })
 
     if skipped_no_event:
@@ -349,7 +399,9 @@ def load(records: List[Dict[str, Any]], batch: int = 2000) -> int:
         "ntsb_number", "public_docket", "event_date", "event_type",
         "highest_injury", "aircraft_damage", "tail_number",
         "aircraft_make_model", "operator_name", "total_fatalities",
-        "location_city", "location_state", "location_country", "raw_data",
+        "location_city", "location_state", "location_country",
+        "serial_number", "aircraft_category", "oper_cert_num", "oper_code",
+        "raw_data",
     )
 
     # The three enum columns need an explicit cast in the VALUES template;
@@ -361,7 +413,10 @@ def load(records: List[Dict[str, Any]], batch: int = 2000) -> int:
         " CAST(%(aircraft_damage)s AS gtj.aircraft_damage_level),"
         " %(tail_number)s, %(aircraft_make_model)s, %(operator_name)s,"
         " %(total_fatalities)s, %(location_city)s, %(location_state)s,"
-        " %(location_country)s, 'NTSB_BULK_AVALL', now(),"
+        " %(location_country)s,"
+        " %(serial_number)s, %(aircraft_category)s, %(oper_cert_num)s,"
+        " %(oper_code)s,"
+        " 'NTSB_BULK_AVALL', now(),"
         " CAST(%(raw_data)s AS jsonb))"
     )
 
@@ -383,6 +438,22 @@ def load(records: List[Dict[str, Any]], batch: int = 2000) -> int:
             location_city = EXCLUDED.location_city,
             location_state = EXCLUDED.location_state,
             location_country = EXCLUDED.location_country,
+
+            -- These MUST be in the UPDATE arm, not just the INSERT list.
+            -- Every one of the 32,269 rows already present takes this path,
+            -- so omitting them would leave the attribution gate reading NULL
+            -- on the entire historical table and only populate rows for
+            -- accidents that happen from now on.
+            --
+            -- Plain assignment rather than COALESCE: the NTSB is the sole
+            -- authority for these four, and a field it has since blanked
+            -- (a corrected serial, a withdrawn operator code) should clear
+            -- here too rather than preserve a stale value forever.
+            serial_number = EXCLUDED.serial_number,
+            aircraft_category = EXCLUDED.aircraft_category,
+            oper_cert_num = EXCLUDED.oper_cert_num,
+            oper_code = EXCLUDED.oper_code,
+
             data_source = 'NTSB_BULK_AVALL',
             last_verified = now(),
             raw_data = EXCLUDED.raw_data
