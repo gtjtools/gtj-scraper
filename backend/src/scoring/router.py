@@ -589,7 +589,24 @@ async def full_scoring_flow(
             # query BY (a tail or an operator id) and the read did not raise.
             # An operator with neither is genuinely unassessable and keeps its
             # GREY flag — which is the §3a protection, preserved.
-            snapshot_queried = bool(fleet_tail_numbers or cached_operator_id)
+            # A FLEET is what makes the snapshot a real answer.
+            #
+            # An operator_id alone is NOT enough. gtj.ntsb_incidents.operator_id
+            # is populated on a minority of rows, so for an operator with no
+            # aircraft the "query" can only ever return nothing — there is no
+            # tail to match and almost certainly no operator link either. That
+            # is not a clean record, it is an absence of data.
+            #
+            # Measured: 1KHomes, LLC has 0 aircraft and no certificate. Treating
+            # its empty result as assessed moved it from 84.21 to 98.87 —
+            # straight into Pinnacle on no evidence whatsoever. 103 of 1,955
+            # operators have no tails, so this would have minted Pinnacle scores
+            # across all of them.
+            #
+            # Requiring a tail keeps the §3a contract: evidence we could have
+            # found and did not is a finding; evidence we could never have
+            # found is a gap.
+            snapshot_queried = bool(fleet_tail_numbers)
             if cached_accidents:
                 print(f"  → Falling back to the NTSB bulk snapshot: "
                       f"{len(cached_accidents)} accident record(s)")
