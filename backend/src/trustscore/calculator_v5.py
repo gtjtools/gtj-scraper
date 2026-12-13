@@ -297,6 +297,23 @@ class RiskEvent:
     #: survives into both the penalty arithmetic and the flag.
     severity_tier: Optional[int] = None
 
+    #: Which certificate held the airframe when this happened —
+    #: CURRENT_OPERATOR_VERIFIED, CURRENT_OPERATOR_ASSUMED or PRIOR_OPERATOR,
+    #: from src.trustscore.attribution. Assigned at ingestion, where the NTSB
+    #: operator fields are still in scope.
+    #:
+    #: Carried on the event rather than filtered at the source because the two
+    #: scores legitimately disagree about it: a PRIOR_OPERATOR event is
+    #: excluded from the certificate score but KEPT on the hull, since
+    #: structural damage belongs to the airframe whoever was flying it. The
+    #: narrative then needs the status to exonerate the current operator in
+    #: the same paragraph that documents the damage.
+    #:
+    #: Empty string means not classified — events from sources with no
+    #: operator fields at all (SDRS, DOCINDEX liens, FAA enforcement).
+    attribution_status: str = ""
+    attribution_basis: str = ""
+
     # ── Catastrophe facts (§4.1a circuit breaker) ────────────────────────────
     #
     # Carried as raw facts rather than folded into `severity`, because the

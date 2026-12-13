@@ -389,6 +389,14 @@ def _describe_events(events: List[RiskEvent], limit: int = 10) -> List[Dict[str,
             entry["source"] = event.source
         if event.reference:
             entry["reference"] = event.reference
+        # Attribution reaches the model only when it was actually determined.
+        # Emitting an empty status on an SDR or a lien — sources that have no
+        # operator fields — would invite the narrative to reason about custody
+        # where no custody evidence exists.
+        if getattr(event, "attribution_status", ""):
+            entry["attribution_status"] = event.attribution_status
+            if getattr(event, "attribution_basis", ""):
+                entry["attribution_basis"] = event.attribution_basis
         described.append(entry)
     return described
 
@@ -799,6 +807,31 @@ listed, state explicitly that the findings in this report cover all of them. \
 If `trade_names` is empty the certificate could not be resolved — say the \
 operator's other trading identities could not be established, and do not imply \
 it has none.
+- ATTRIBUTION IS SUPPLIED, NEVER INFERRED. Every adverse event in the payload \
+carries an `attribution_status` of CURRENT_OPERATOR_VERIFIED, \
+CURRENT_OPERATOR_ASSUMED or PRIOR_OPERATOR, with an `attribution_basis` naming \
+the evidence. Records that failed airframe verification are already absent — \
+they described a different aircraft wearing a recycled registration — so every \
+event you can see is confirmed to concern the subject airframe. Do not \
+speculate about custody, question whether an event belongs to this operator, \
+or reason about N-number reuse.
+- PRIOR_OPERATOR: DOCUMENT THE AIRFRAME, EXONERATE THE OPERATOR. When an event \
+reads PRIOR_OPERATOR, federal records confirm it occurred BEFORE this aircraft \
+joined the current operator's certificate. You MUST still cite it — structural \
+damage, mechanical failures and prior encumbrances remain facts about the \
+physical airframe a client is being quoted. In the SAME paragraph you MUST \
+state plainly that the event predates the current operator's custody (naming \
+`prior_operator_name` if the payload supplies it, otherwise "under a previous \
+operator"), and that it reflects the airframe's history rather than this \
+operator's safety management, maintenance programme or operational culture. \
+NEVER present a PRIOR_OPERATOR event as evidence about the current operator's \
+fleet-wide safety, crew training or management standards, and never let one \
+colour the Executive Summary's verdict on the operator.
+- CURRENT_OPERATOR_ASSUMED IS NOT A DOUBT. It means the NTSB record carried no \
+operator certificate or code, so the event is attributed to the current \
+operator as the conservative default. Report it exactly as you would a \
+VERIFIED event. Do NOT hedge, do not write "may have", and do not tell the \
+reader the attribution is uncertain.
 - CATASTROPHIC EVENTS OVERRIDE EVERYTHING, AND YOU MUST SAY WHICH AIRCRAFT. \
 If the flight-safety block carries `catastrophic_events`, a fatal accident or \
 hull loss occurred on this certificate recently. Two sub-keys distinguish the \

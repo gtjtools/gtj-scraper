@@ -284,6 +284,11 @@ def split_fleet_events(
                 # exposure normalization and decay will already have diluted.
                 fatalities=_fatality_count(event),
                 aircraft_damage=str(event.get("aircraft_damage") or ""),
+                # Set by the attribution gate at load time. Survives onto the
+                # event so the narrative can exonerate a current operator for
+                # a PRIOR_OPERATOR event it is still required to document.
+                attribution_status=str(event.get("attribution_status") or ""),
+                attribution_basis=str(event.get("attribution_basis") or ""),
                 investigation_status=str(
                     event.get("investigation_status")
                     or event.get("report_type")
@@ -940,25 +945,43 @@ def fetch_cached_accidents(
         session = db_session_factory()
         rows = session.execute(
             text("""
-                SELECT DISTINCT ON (ntsb_incident_id)
-                       ntsb_incident_id,
-                       ntsb_number, public_docket, event_date, tail_number,
-                       event_type::text AS event_type,
-                       highest_injury::text AS highest_injury,
-                       aircraft_damage::text AS aircraft_damage,
-                       total_fatalities,
-                       data_source
-                FROM gtj.ntsb_incidents
+                SELECT DISTINCT ON (i.ntsb_incident_id)
+                       i.ntsb_incident_id,
+                       i.ntsb_number, i.public_docket, i.event_date,
+                       i.tail_number,
+                       i.event_type::text AS event_type,
+                       i.highest_injury::text AS highest_injury,
+                       i.aircraft_damage::text AS aircraft_damage,
+                       i.total_fatalities,
+                       i.data_source,
+                       -- P108 attribution fields, plus the registry side of
+                       -- the comparison. The airframe gate needs both serials
+                       -- in one row; fetching our own per event would be a
+                       -- query per accident.
+                       i.serial_number     AS ntsb_serial,
+                       i.aircraft_category AS ntsb_category,
+                       i.oper_cert_num,
+                       i.oper_code,
+                       a.serial_number     AS registry_serial,
+                       a.make_model        AS registry_make_model,
+                       a.mfr_year          AS registry_mfr_year
+                FROM gtj.ntsb_incidents i
+                -- LEFT: an operator-attributed row with no tail still has to
+                -- come through. It simply has no registry side to compare,
+                -- and the gate treats that as "not comparable", not "fails".
+                LEFT JOIN gtj.aircraft a
+                       ON a.tail_number IS NOT NULL
+                      AND UPPER(TRIM(a.tail_number)) = UPPER(TRIM(i.tail_number))
                 WHERE (
-                        data_source = 'NTSB_BULK_AVALL'
+                        i.data_source = 'NTSB_BULK_AVALL'
                         AND :has_tails
-                        AND UPPER(tail_number) = ANY(:tails)
+                        AND UPPER(i.tail_number) = ANY(:tails)
                       )
                    OR (
                         :operator_id IS NOT NULL
-                        AND operator_id = CAST(:operator_id AS uuid)
+                        AND i.operator_id = CAST(:operator_id AS uuid)
                       )
-                ORDER BY ntsb_incident_id, event_date DESC
+                ORDER BY i.ntsb_incident_id, i.event_date DESC
             """),
             {
                 "tails": normalized or [""],
@@ -973,6 +996,41 @@ def fetch_cached_accidents(
             key=lambda r: (r["event_date"] is not None, r["event_date"]),
             reverse=True,
         )
+
+        # GATE 1 — airframe identity. A tail number is not an identity: 146 of
+        # 758 comparable fleet matches are a different hull wearing a recycled
+        # N-number, 28 of them fatal. Discarding here rather than at the
+        # caller means no scoring path can consume one by forgetting to ask.
+        #
+        # Rows with no registry side (operator-attributed, no tail) pass
+        # through: there is nothing to compare, which is not the same as a
+        # conflict. Those are the 141 NTSB_JSON_IMPORT rows the operator arm
+        # exists to reach.
+        from src.trustscore.attribution import gate_airframe_identity
+
+        kept = []
+        for row in rows:
+            ok, reason = gate_airframe_identity(
+                {
+                    "serial_number": row["ntsb_serial"],
+                    "aircraft_category": row["ntsb_category"],
+                    "event_date": row["event_date"],
+                },
+                {
+                    "serial_number": row["registry_serial"],
+                    "make_model": row["registry_make_model"],
+                    "mfr_year": row["registry_mfr_year"],
+                },
+            )
+            if ok:
+                kept.append(row)
+            else:
+                logger.info(
+                    "Airframe gate discarded %s on %s: %s",
+                    row["public_docket"] or row["ntsb_number"],
+                    row["tail_number"], reason,
+                )
+        rows = kept
 
         return [
             {

@@ -202,6 +202,15 @@ def load_tail_evidence(tails: List[str]) -> Dict[str, Dict[str, List]]:
     # at all, so passing [] for the other ~11,900 would assert a search that
     # never happened, and that assertion is exactly what lets a tail bypass the
     # §2a cap.
+    from src.trustscore.attribution import (
+        PRIOR_OPERATOR,
+        gate_airframe_identity,
+        gate_operator_attribution,
+    )
+
+    discarded_airframe = 0
+    prior_operator_events = 0
+
     evidence: Dict[str, Dict[str, Any]] = defaultdict(
         lambda: {"accidents": [], "liens": [], "searched": False}
     )
@@ -211,16 +220,68 @@ def load_tail_evidence(tails: List[str]) -> Dict[str, Dict[str, List]]:
     session = SessionLocal()
     try:
         for row in session.execute(text("""
-            SELECT UPPER(TRIM(tail_number)) AS tail, ntsb_number, public_docket,
-                   event_date, event_type::text AS event_type,
-                   highest_injury::text AS highest_injury,
-                   aircraft_damage::text AS aircraft_damage,
-                   total_fatalities, data_source
-            FROM gtj.ntsb_incidents
-            WHERE tail_number IS NOT NULL
-              AND UPPER(TRIM(tail_number)) = ANY(:tails)
+            SELECT UPPER(TRIM(i.tail_number)) AS tail, i.ntsb_number,
+                   i.public_docket,
+                   i.event_date, i.event_type::text AS event_type,
+                   i.highest_injury::text AS highest_injury,
+                   i.aircraft_damage::text AS aircraft_damage,
+                   i.total_fatalities, i.data_source,
+                   i.serial_number     AS ntsb_serial,
+                   i.aircraft_category AS ntsb_category,
+                   i.oper_cert_num, i.oper_code,
+                   reg.serial_number   AS registry_serial,
+                   reg.make_model      AS registry_make_model,
+                   reg.mfr_year        AS registry_mfr_year,
+                   owner.certificate_number,
+                   (SELECT MIN(d.certificate_issued_date)
+                      FROM gtj.certificate_dbas d
+                     WHERE d.certificate_issued_date IS NOT NULL
+                       AND UPPER(TRIM(d.certificate_designator))
+                           = UPPER(TRIM(owner.certificate_number))
+                   ) AS certificate_issue_date
+            FROM gtj.ntsb_incidents i
+            LEFT JOIN gtj.aircraft reg
+                   ON reg.tail_number IS NOT NULL
+                  AND UPPER(TRIM(reg.tail_number)) = UPPER(TRIM(i.tail_number))
+            LEFT JOIN gtj.operators owner
+                   ON owner.operator_id = reg.operator_id
+            WHERE i.tail_number IS NOT NULL
+              AND UPPER(TRIM(i.tail_number)) = ANY(:tails)
         """), {"tails": tails}).mappings():
+            # GATE 1 applies to the hull exactly as it does to the certificate:
+            # a record about a different airframe is not this airframe's
+            # history, whoever was flying it.
+            ok, reason = gate_airframe_identity(
+                {"serial_number": row["ntsb_serial"],
+                 "aircraft_category": row["ntsb_category"],
+                 "event_date": row["event_date"]},
+                {"serial_number": row["registry_serial"],
+                 "make_model": row["registry_make_model"],
+                 "mfr_year": row["registry_mfr_year"]},
+            )
+            if not ok:
+                discarded_airframe += 1
+                continue
+
+            # GATE 2 does NOT filter here — it LABELS. Structural damage and
+            # mechanical history belong to the physical airframe regardless of
+            # which certificate held it, so a PRIOR_OPERATOR event still
+            # penalizes Htailhistory. The status rides along so the tail audit
+            # can document the hull damage and exonerate the current operator
+            # in the same breath, and so a sister tail never inherits it.
+            status, basis = gate_operator_attribution(
+                {"oper_cert_num": row["oper_cert_num"],
+                 "oper_code": row["oper_code"],
+                 "event_date": row["event_date"]},
+                {"certificate_number": row["certificate_number"],
+                 "certificate_issue_date": row["certificate_issue_date"]},
+            )
+            if status == PRIOR_OPERATOR:
+                prior_operator_events += 1
+
             evidence[row["tail"]]["accidents"].append({
+                "attribution_status": status,
+                "attribution_basis": basis,
                 "event_id": row["public_docket"] or row["ntsb_number"],
                 # ISO string: these end up in trust_scores.factors, which is
                 # jsonb and cannot serialize a datetime (see e468982).
@@ -262,6 +323,11 @@ def load_tail_evidence(tails: List[str]) -> Dict[str, Dict[str, List]]:
             evidence[tail]["searched"] = True
     finally:
         session.close()
+
+    if discarded_airframe or prior_operator_events:
+        print(f"    tail evidence: {discarded_airframe:,} accidents discarded as "
+              f"a different airframe, {prior_operator_events:,} kept on the hull "
+              f"but attributed to a prior operator")
 
     return evidence
 
@@ -307,6 +373,17 @@ def load_fleet_events(
     present even though the live query is not repeated.
     """
     from src.trustscore.adapter_v5 import normalize_operator_name
+    from src.trustscore.attribution import (
+        OPERATOR_SCOREABLE,
+        gate_airframe_identity,
+        gate_operator_attribution,
+    )
+
+    #: Counted rather than silently dropped. A gate that quietly removes a
+    #: fifth of the safety evidence is indistinguishable from a broken join,
+    #: so the totals are printed at the end of the load.
+    discarded_airframe = 0
+    discarded_prior = 0
 
     by_norm: Dict[str, List[str]] = defaultdict(list)
     for operator_id, operator in operators.items():
@@ -337,7 +414,27 @@ def load_fleet_events(
                    i.event_date, i.event_type::text AS event_type,
                    i.highest_injury::text AS highest_injury,
                    i.aircraft_damage::text AS aircraft_damage,
-                   i.total_fatalities, i.tail_number, i.data_source
+                   i.total_fatalities, i.tail_number, i.data_source,
+                   -- P108 attribution fields and the registry side of the
+                   -- airframe comparison, so the gate runs without a second
+                   -- query per accident.
+                   i.serial_number     AS ntsb_serial,
+                   i.aircraft_category AS ntsb_category,
+                   i.oper_cert_num, i.oper_code,
+                   reg.serial_number   AS registry_serial,
+                   reg.make_model      AS registry_make_model,
+                   reg.mfr_year        AS registry_mfr_year,
+                   owner.certificate_number,
+                   -- gtj.operators has no certificate issue date; the FAA one
+                   -- lives in certificate_dbas keyed by designator, which is
+                   -- the same source load_issuance_dates reads. MIN() because
+                   -- a designator can hold several DBA rows.
+                   (SELECT MIN(d.certificate_issued_date)
+                      FROM gtj.certificate_dbas d
+                     WHERE d.certificate_issued_date IS NOT NULL
+                       AND UPPER(TRIM(d.certificate_designator))
+                           = UPPER(TRIM(owner.certificate_number))
+                   ) AS certificate_issue_date
             FROM gtj.ntsb_incidents i
             JOIN gtj.operators owner
               ON owner.operator_id = i.operator_id
@@ -349,9 +446,43 @@ def load_fleet_events(
                           AND a.tail_number IS NOT NULL
                           AND UPPER(TRIM(a.tail_number)) = UPPER(TRIM(i.tail_number))
                   ))
+            LEFT JOIN gtj.aircraft reg
+                   ON reg.operator_id = owner.operator_id
+                  AND reg.tail_number IS NOT NULL
+                  AND UPPER(TRIM(reg.tail_number)) = UPPER(TRIM(i.tail_number))
             WHERE owner.operator_id = ANY(CAST(:ids AS uuid[]))
         """), {"ids": list(operators)}).mappings():
+            # GATE 1 — this record must be about an airframe on this
+            # certificate before it can count against it.
+            ok, reason = gate_airframe_identity(
+                {"serial_number": row["ntsb_serial"],
+                 "aircraft_category": row["ntsb_category"],
+                 "event_date": row["event_date"]},
+                {"serial_number": row["registry_serial"],
+                 "make_model": row["registry_make_model"],
+                 "mfr_year": row["registry_mfr_year"]},
+            )
+            if not ok:
+                discarded_airframe += 1
+                continue
+
+            # GATE 2 — a proven prior-operator event contributes 0.0 to the
+            # certificate score and is stripped from the operator audit
+            # payload entirely. The hull still carries it; see the tail path.
+            status, basis = gate_operator_attribution(
+                {"oper_cert_num": row["oper_cert_num"],
+                 "oper_code": row["oper_code"],
+                 "event_date": row["event_date"]},
+                {"certificate_number": row["certificate_number"],
+                 "certificate_issue_date": row["certificate_issue_date"]},
+            )
+            if status not in OPERATOR_SCOREABLE:
+                discarded_prior += 1
+                continue
+
             events[str(row["operator_id"])].append({
+                "attribution_status": status,
+                "attribution_basis": basis,
                 "event_id": row["public_docket"] or row["ntsb_number"],
                 "event_date": (
                     row["event_date"].isoformat()
@@ -422,6 +553,10 @@ def load_fleet_events(
                 events[operator_id].append(dict(payload))
     finally:
         session.close()
+
+    if discarded_airframe or discarded_prior:
+        print(f"    attribution gates: {discarded_airframe:,} discarded as a "
+              f"different airframe, {discarded_prior:,} as a prior operator")
 
     return events
 
