@@ -381,9 +381,25 @@ def aids_event_points(
         # structural case through to Tier 3.
         if tier == 0:
             return 0.0, 0, reason
-        return UNMATCHED_ACCIDENT_POINTS, tier, (
-            "Accident not present in the NTSB register; scored on the accident "
-            "schedule. " + reason
+        # The accident schedule applies to an accident that actually damaged
+        # the aeroplane. The spec sets 25.0 against SUB damage; handing the
+        # same 25.0 to an accident recorded as MIN or with no damage code at
+        # all overstates it by an order of magnitude against the tier it was
+        # just assigned. Observed live: Air Methods carried Tier 1 AIDS events
+        # at sev=25.0, i.e. "routine minor" scored as a hull loss.
+        #
+        # So the accident weight is reserved for structural damage, and a
+        # milder accident keeps its tier points. Either way the event is still
+        # flagged as an accident for the narrative — only the arithmetic
+        # differs.
+        if tier >= 3:
+            return UNMATCHED_ACCIDENT_POINTS, tier, (
+                "Accident not present in the NTSB register, with structural "
+                "damage; scored on the accident schedule. " + reason
+            )
+        return TIER_POINTS[tier], tier, (
+            "Accident not present in the NTSB register; no structural damage "
+            "recorded, so scored on its tier. " + reason
         )
 
     tier, reason = classify_aids_tier(
@@ -422,3 +438,179 @@ def apply_tier_1_cap(points_by_tier: Dict[int, float]) -> float:
     for tier, points in points_by_tier.items():
         total += min(points, TIER_1_FLEET_CAP) if tier == 1 else points
     return total
+
+
+# ─── Loaders: AIDS events for a fleet or a tail ───────────────────────────────
+
+def load_aids_for_operators(
+    operator_ids: Sequence[str],
+    db_session_factory: Any = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    AIDS events per operator, in ONE query, as canonical event dicts.
+
+    Matched two ways, mirroring how the NTSB loader reaches an operator:
+
+      * by the 4-character certificate designator. Our certificate_number
+        stores the FULL certificate ('GLRA358E'), while AIDS stores only the
+        designator ('GLRA'), so the join is on LEFT(cert, 4). Comparing the
+        whole string yields zero matches — a real bug caught by measurement,
+        since 257 designators do in fact match.
+      * by a tail on the operator's current fleet, which reaches events the
+        FAA logged without an operator code.
+
+    Returns {operator_id: [canonical event, ...]} with the Gate 4 tier and
+    points NOT yet applied — the caller decides hull vs certificate.
+    """
+    if not operator_ids:
+        return {}
+
+    if db_session_factory is None:
+        from src.common.config import SessionLocal
+        db_session_factory = SessionLocal
+
+    from sqlalchemy import text
+
+    events: Dict[str, List[Dict[str, Any]]] = {}
+    session = db_session_factory()
+    try:
+        rows = session.execute(text("""
+            SELECT DISTINCT ON (a.aids_incident_id, o.operator_id)
+                   o.operator_id, a.case_id, a.event_type, a.event_date,
+                   a.aircraft_damage, a.tail_number, a.operator_code,
+                   a.operator_name, a.ntsb_id, a.remarks, a.phase_of_flight,
+                   a.fatalities_count, a.injuries_count,
+                   reg.serial_number   AS registry_serial,
+                   reg.make_model      AS registry_make_model,
+                   reg.mfr_year        AS registry_mfr_year,
+                   o.certificate_number
+            FROM gtj.aids_incidents a
+            JOIN gtj.operators o
+              ON (a.operator_code IS NOT NULL
+                  AND UPPER(TRIM(a.operator_code))
+                      = UPPER(LEFT(TRIM(o.certificate_number), 4)))
+              OR (a.tail_number IS NOT NULL
+                  AND EXISTS (
+                        SELECT 1 FROM gtj.aircraft f
+                        WHERE f.operator_id = o.operator_id
+                          AND f.tail_number IS NOT NULL
+                          AND UPPER(TRIM(f.tail_number)) = UPPER(TRIM(a.tail_number))
+                  ))
+            LEFT JOIN gtj.aircraft reg
+                   ON reg.operator_id = o.operator_id
+                  AND reg.tail_number IS NOT NULL
+                  AND UPPER(TRIM(reg.tail_number)) = UPPER(TRIM(a.tail_number))
+            WHERE o.operator_id = ANY(CAST(:ids AS uuid[]))
+        """), {"ids": list(operator_ids)}).mappings().all()
+
+        for row in rows:
+            event = as_canonical_aids_event(row)
+            # Carried so Gate 1 can verify identity without a second query.
+            event["registry_serial"] = row["registry_serial"]
+            event["registry_make_model"] = row["registry_make_model"]
+            event["registry_mfr_year"] = row["registry_mfr_year"]
+            event["certificate_number"] = row["certificate_number"]
+            events.setdefault(str(row["operator_id"]), []).append(event)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+    return events
+
+
+def load_aids_for_tails(
+    tails: Sequence[str],
+    db_session_factory: Any = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    AIDS events per registration, in ONE query.
+
+    Keyed on the tail alone: an event belongs to the airframe it happened to,
+    whoever was operating it. Gate 3 then labels custody without removing the
+    event, because structural damage stays with the hull.
+    """
+    if not tails:
+        return {}
+
+    if db_session_factory is None:
+        from src.common.config import SessionLocal
+        db_session_factory = SessionLocal
+
+    from sqlalchemy import text
+
+    events: Dict[str, List[Dict[str, Any]]] = {}
+    session = db_session_factory()
+    try:
+        rows = session.execute(text("""
+            SELECT UPPER(TRIM(a.tail_number)) AS tail,
+                   a.case_id, a.event_type, a.event_date, a.aircraft_damage,
+                   a.tail_number, a.operator_code, a.operator_name, a.ntsb_id,
+                   a.remarks, a.phase_of_flight, a.fatalities_count,
+                   a.injuries_count,
+                   reg.serial_number AS registry_serial,
+                   reg.make_model    AS registry_make_model,
+                   reg.mfr_year      AS registry_mfr_year,
+                   owner.certificate_number
+            FROM gtj.aids_incidents a
+            LEFT JOIN gtj.aircraft reg
+                   ON reg.tail_number IS NOT NULL
+                  AND UPPER(TRIM(reg.tail_number)) = UPPER(TRIM(a.tail_number))
+            LEFT JOIN gtj.operators owner ON owner.operator_id = reg.operator_id
+            WHERE a.tail_number IS NOT NULL
+              AND UPPER(TRIM(a.tail_number)) = ANY(:tails)
+        """), {"tails": list(tails)}).mappings().all()
+
+        for row in rows:
+            event = as_canonical_aids_event(row)
+            event["registry_serial"] = row["registry_serial"]
+            event["registry_make_model"] = row["registry_make_model"]
+            event["registry_mfr_year"] = row["registry_mfr_year"]
+            event["certificate_number"] = row["certificate_number"]
+            events.setdefault(row["tail"], []).append(event)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+    return events
+
+
+def reconcile_with_ntsb(
+    aids_events: Sequence[Dict[str, Any]],
+    ntsb_events: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    """
+    Run Gate 2 over one entity's events.
+
+    Returns (merged_ntsb_events, net_new_aids_events, merge_count):
+
+      * merged_ntsb_events — every NTSB event, with its AIDS twin folded in
+        where one was found. Same length as `ntsb_events`, so the caller's
+        scoring is unchanged in count: a merged event is scored ONCE, on the
+        NTSB severity.
+      * net_new_aids_events — AIDS events with no NTSB counterpart. These are
+        the ones Gate 4 tiers.
+
+    An AIDS row may only merge once. Without that guard a tail with two
+    same-week events could absorb one AIDS record into both NTSB rows and
+    double-count the backfill.
+    """
+    by_id = {id(event): dict(event) for event in ntsb_events}
+    order = [id(event) for event in ntsb_events]
+    net_new: List[Dict[str, Any]] = []
+    merges = 0
+
+    for aids_event in aids_events:
+        candidates = [by_id[key] for key in order if not by_id[key].get("aids_case_id")]
+        match = match_aids_to_ntsb(aids_event, candidates)
+        if match is None:
+            net_new.append(aids_event)
+            continue
+        for key in order:
+            if by_id[key] is match or by_id[key].get("event_id") == match.get("event_id"):
+                by_id[key] = merge_canonical(by_id[key], aids_event)
+                merges += 1
+                break
+
+    return [by_id[key] for key in order], net_new, merges

@@ -314,6 +314,19 @@ class RiskEvent:
     attribution_status: str = ""
     attribution_basis: str = ""
 
+    #: Which registers recorded this event — ["NTSB"], ["FAA_AIDS"], or both
+    #: when Gate 2 merged them. A merged event is scored ONCE (on the NTSB
+    #: severity) and must be CITED once, naming both identifiers.
+    sources: Optional[List[str]] = None
+    #: FAA AIDS case number, for the dual citation.
+    aids_case_id: str = ""
+    #: Gate 4 tier (0-3) on a net-new AIDS event; None on anything else,
+    #: including a merged event, which is scored on NTSB severity instead.
+    aids_tier: Optional[int] = None
+    #: The FAA's plain-English narrative. Often the only prose available while
+    #: an NTSB docket is still preliminary.
+    aids_remarks: str = ""
+
     # ── Catastrophe facts (§4.1a circuit breaker) ────────────────────────────
     #
     # Carried as raw facts rather than folded into `severity`, because the

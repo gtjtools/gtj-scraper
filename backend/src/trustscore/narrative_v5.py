@@ -397,6 +397,16 @@ def _describe_events(events: List[RiskEvent], limit: int = 10) -> List[Dict[str,
             entry["attribution_status"] = event.attribution_status
             if getattr(event, "attribution_basis", ""):
                 entry["attribution_basis"] = event.attribution_basis
+        # Provenance. `sources` is what tells the model a dual-listed event is
+        # ONE occurrence to be cited with both identifiers, rather than two.
+        if getattr(event, "sources", None):
+            entry["sources"] = list(event.sources)
+        if getattr(event, "aids_case_id", ""):
+            entry["aids_case_id"] = event.aids_case_id
+        if getattr(event, "aids_tier", None) is not None:
+            entry["aids_tier"] = event.aids_tier
+        if getattr(event, "aids_remarks", ""):
+            entry["aids_remarks"] = event.aids_remarks
         described.append(entry)
     return described
 
@@ -520,6 +530,19 @@ def build_audit_payload(
     return {
         "operator_name": operator.operator_name,
         "certificate_designator": operator.certificate_designator,
+        # Which safety registers were actually queried. The clean-confirmation
+        # guardrail turns on this: an empty events list means "both registers
+        # returned nothing" only when both were consulted, and means "we did
+        # not look" otherwise. Without the flag the model cannot tell those
+        # apart, and §3a exists precisely because silence read as good news.
+        #
+        # ntsb reflects the real query state (GREY when the source was
+        # unreachable); faa_aids is True because the register is ingested
+        # locally and is therefore always consulted when scoring runs.
+        "safety_sources_checked": {
+            "ntsb": bool(getattr(operator, "safety_sources_queried", True)),
+            "faa_aids": True,
+        },
         # Every name this certificate trades under (§8).
         #
         # A charter is sold under a trade name while the safety and
@@ -832,6 +855,37 @@ operator certificate or code, so the event is attributed to the current \
 operator as the conservative default. Report it exactly as you would a \
 VERIFIED event. Do NOT hedge, do not write "may have", and do not tell the \
 reader the attribution is uncertain.
+- ONE EVENT PER ENTRY, EVEN WHEN TWO REGISTERS RECORDED IT. Each object in the \
+events list is one distinct real-world occurrence. When its `sources` array \
+contains both "NTSB" and "FAA_AIDS", the NTSB and the FAA both logged the SAME \
+event — report it ONCE and cite both identifiers together, e.g. "NTSB \
+WPR25LA288 / FAA AIDS Case #192640". Never present a dual-listed event as two \
+separate incidents, and never add their severities together.
+- FAA AIDS RECORDS INCIDENTS, NOT ACCIDENTS. `event_type` "I" is an INCIDENT. \
+Never call one a crash, an accident, or a hull loss. Never write "fatal \
+accident" or "hull loss" unless `fatalities_count` is greater than zero or \
+`aircraft_damage` is "DES"/"Destroyed". State the recorded damage exactly as \
+given — None, Minor, Substantial or Destroyed — and do not upgrade it.
+- CALIBRATE TONE TO `aids_tier`. The tier is supplied; do not re-derive it. \
+  * Tier 1 is a routine minor event — a blown tyre, a precautionary return. \
+    Report it factually and say plainly that isolated minor events are normal \
+    in active Part 135 flying. A single Tier 1 event is NOT a pattern, is not \
+    a cause for concern, and must not be written up as one. \
+  * Tier 2 is avoidable ground handling or a procedural lapse — a taxi \
+    wingtip strike, a runway light. Name the specific lapse. \
+  * Tier 3 is a severe operational finding — gear-up landing, runway \
+    excursion, fuel exhaustion, or substantial structural damage. Give it \
+    full weight and, for an airframe report, direct the broker to verify \
+    return-to-service sign-offs and major repair records. \
+  Tier 0 events are already absent from the payload: they were exempted as \
+normal operations or an external act of God. Never infer that a quiet safety \
+section means the sources were not consulted.
+- WHEN BOTH REGISTERS ARE CLEAN, SAY SO. If the events list is empty and \
+`safety_sources_checked` confirms both `ntsb` and `faa_aids` were queried, \
+state clearly that BOTH the NTSB accident register and the FAA AIDS incident \
+register returned zero adverse records. That is a stronger and more useful \
+finding than silence, and it is the one case where an empty section is good \
+news rather than a gap.
 - CATASTROPHIC EVENTS OVERRIDE EVERYTHING, AND YOU MUST SAY WHICH AIRCRAFT. \
 If the flight-safety block carries `catastrophic_events`, a fatal accident or \
 hull loss occurred on this certificate recently. Two sub-keys distinguish the \

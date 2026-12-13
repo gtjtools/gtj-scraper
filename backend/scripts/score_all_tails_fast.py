@@ -324,10 +324,75 @@ def load_tail_evidence(tails: List[str]) -> Dict[str, Dict[str, List]]:
     finally:
         session.close()
 
+    # ── FAA AIDS, hull side ─────────────────────────────────────────────────
+    #
+    # Scored with for_hull=True, which inverts two rules against the operator
+    # pass: an Act of God that caused SUB damage is Tier 3 here (the airframe
+    # genuinely needed structural repair) and Tier 0 there (nobody flew badly);
+    # a zero-damage prior-operator blip is Tier 0 here (the hull is unharmed)
+    # and never reaches there at all.
+    from src.trustscore.aids_gates import (
+        aids_event_points, load_aids_for_tails, reconcile_with_ntsb,
+    )
+
+    aids_by_tail = load_aids_for_tails(tails)
+    aids_merged = aids_scored = aids_tier0 = 0
+    for tail, aids_events in aids_by_tail.items():
+        bucket = evidence[tail]
+        reconciled, net_new, merges = reconcile_with_ntsb(
+            aids_events, bucket["accidents"])
+        aids_merged += merges
+        if merges:
+            bucket["accidents"] = reconciled
+
+        for aids_event in net_new:
+            ok, _ = gate_airframe_identity(
+                {"serial_number": None,
+                 "aircraft_category": aids_event.get("aircraft_type"),
+                 "event_date": aids_event.get("event_date")},
+                {"serial_number": aids_event.get("registry_serial"),
+                 "make_model": aids_event.get("registry_make_model"),
+                 "mfr_year": aids_event.get("registry_mfr_year")},
+            )
+            if not ok:
+                discarded_airframe += 1
+                continue
+
+            # Gate 3 LABELS here, it does not filter — the hull carries its
+            # damage whoever was flying.
+            status, basis = gate_operator_attribution(
+                {"oper_cert_num": None,
+                 "oper_code": aids_event.get("aids_operator_code"),
+                 "event_date": aids_event.get("event_date")},
+                {"certificate_number": aids_event.get("certificate_number"),
+                 "certificate_issue_date": None},
+            )
+            if status == PRIOR_OPERATOR:
+                prior_operator_events += 1
+
+            points, tier, reason = aids_event_points(
+                aids_event, for_hull=True, attribution_status=status)
+            if tier == 0 or points <= 0.0:
+                aids_tier0 += 1
+                continue
+
+            aids_scored += 1
+            bucket["accidents"].append({
+                **aids_event,
+                "severity": points,
+                "aids_tier": tier,
+                "aids_tier_reason": reason,
+                "attribution_status": status,
+                "attribution_basis": basis,
+            })
+
     if discarded_airframe or prior_operator_events:
         print(f"    tail evidence: {discarded_airframe:,} accidents discarded as "
               f"a different airframe, {prior_operator_events:,} kept on the hull "
               f"but attributed to a prior operator")
+    if aids_by_tail:
+        print(f"    tail FAA AIDS: {aids_merged:,} merged with an NTSB record, "
+              f"{aids_scored:,} net-new scored, {aids_tier0:,} Tier 0 exempt")
 
     return evidence
 
@@ -554,9 +619,79 @@ def load_fleet_events(
     finally:
         session.close()
 
+    # ── FAA AIDS ────────────────────────────────────────────────────────────
+    #
+    # Added AFTER the NTSB events so Gate 2 has something to merge against.
+    # A merged event is scored once on the NTSB severity; only a net-new AIDS
+    # record gets a Gate 4 tier.
+    from src.trustscore.aids_gates import (
+        aids_event_points, load_aids_for_operators, reconcile_with_ntsb,
+    )
+
+    aids_by_operator = load_aids_for_operators(list(operators))
+    aids_merged = aids_net_new = aids_scored = aids_tier0 = 0
+    for operator_id, aids_events in aids_by_operator.items():
+        ntsb_events = [e for e in events.get(operator_id, [])
+                       if e.get("source", "").startswith("NTSB")
+                       or e.get("attribution_status")]
+        reconciled, net_new, merges = reconcile_with_ntsb(aids_events, ntsb_events)
+        aids_merged += merges
+
+        # Replace the NTSB events in place with their merged counterparts, so
+        # the dual-source identifiers reach the audit payload.
+        if merges:
+            others = [e for e in events.get(operator_id, []) if e not in ntsb_events]
+            events[operator_id] = others + reconciled
+
+        for aids_event in net_new:
+            aids_net_new += 1
+            ok, _ = gate_airframe_identity(
+                {"serial_number": None,
+                 "aircraft_category": aids_event.get("aircraft_type"),
+                 "event_date": aids_event.get("event_date")},
+                {"serial_number": aids_event.get("registry_serial"),
+                 "make_model": aids_event.get("registry_make_model"),
+                 "mfr_year": aids_event.get("registry_mfr_year")},
+            )
+            if not ok:
+                discarded_airframe += 1
+                continue
+
+            status, basis = gate_operator_attribution(
+                {"oper_cert_num": None,
+                 "oper_code": aids_event.get("aids_operator_code"),
+                 "event_date": aids_event.get("event_date")},
+                {"certificate_number": aids_event.get("certificate_number"),
+                 "certificate_issue_date": None},
+            )
+            if status not in OPERATOR_SCOREABLE:
+                discarded_prior += 1
+                continue
+
+            points, tier, reason = aids_event_points(aids_event, for_hull=False,
+                                                     attribution_status=status)
+            # Tier 0 contributes nothing and is omitted from the payload
+            # entirely — it must never degrade a GREEN safety flag.
+            if tier == 0 or points <= 0.0:
+                aids_tier0 += 1
+                continue
+
+            aids_scored += 1
+            events.setdefault(operator_id, []).append({
+                **aids_event,
+                "severity": points,
+                "aids_tier": tier,
+                "aids_tier_reason": reason,
+                "attribution_status": status,
+                "attribution_basis": basis,
+            })
+
     if discarded_airframe or discarded_prior:
         print(f"    attribution gates: {discarded_airframe:,} discarded as a "
               f"different airframe, {discarded_prior:,} as a prior operator")
+    if aids_by_operator:
+        print(f"    FAA AIDS: {aids_merged:,} merged with an NTSB record, "
+              f"{aids_scored:,} net-new scored, {aids_tier0:,} Tier 0 exempt")
 
     return events
 
