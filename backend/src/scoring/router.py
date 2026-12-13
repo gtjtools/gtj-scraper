@@ -571,11 +571,35 @@ async def full_scoring_flow(
                 fleet_tail_numbers,
                 operator_id=cached_operator_id,
             ) if (fleet_tail_numbers or cached_operator_id) else []
+            # THE FALLBACK ANSWERED vs THE FALLBACK FOUND SOMETHING.
+            #
+            # These are different facts and conflating them is a bug in both
+            # directions. This used to set ntsb_fallback_used only when rows
+            # came back, so an operator with a GENUINELY clean record was
+            # indistinguishable from one we could not assess: 1KHomes, 24/7
+            # Jet, 26 North, 3d Jets and 3DI all have small clean fleets, all
+            # returned 0 rows, and all reported "ntsb: 500" and went to the
+            # retry queue forever.
+            #
+            # The honest test is whether the SNAPSHOT WAS QUERYABLE. It is a
+            # local table — 32,119 rows through 2026-11-30 — so if the query
+            # ran, safety was assessed, and zero rows is the real answer.
+            #
+            # snapshot_queried is therefore True whenever we had something to
+            # query BY (a tail or an operator id) and the read did not raise.
+            # An operator with neither is genuinely unassessable and keeps its
+            # GREY flag — which is the §3a protection, preserved.
+            snapshot_queried = bool(fleet_tail_numbers or cached_operator_id)
             if cached_accidents:
                 print(f"  → Falling back to the NTSB bulk snapshot: "
                       f"{len(cached_accidents)} accident record(s)")
                 ntsb_fallback_used = True
                 total_incidents = len(cached_accidents)
+            elif snapshot_queried:
+                print("  → NTSB bulk snapshot queried: no accident records "
+                      "for this certificate or its fleet")
+                ntsb_fallback_used = True
+                total_incidents = 0
             else:
                 print("  → Safety cannot be assessed; flagging as NOT ASSESSED")
 
