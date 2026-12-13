@@ -170,6 +170,39 @@ check("8 separate Tier 1 events (8.0 raw) cap at 2.0",
       apply_tier_1_cap({1: 8.0}), 2.0)
 check("Tier 2 and 3 are uncapped", apply_tier_1_cap({2: 3.0, 3: 8.0}), 11.0)
 
+print("\n§4.2 TIER 1 CLUSTER ESCALATION (3+ within 24 months)")
+from datetime import date as _date  # noqa: E402
+from src.trustscore.aids_gates import tier_1_cluster  # noqa: E402
+_NOW = _date(2026, 12, 13)
+check("3 Tier 1 inside the window escalates",
+      tier_1_cluster([{"aids_tier": 1, "event_date": f"2026-0{m}-01"}
+                      for m in (1, 2, 3)], _NOW)[0], True)
+check("2 Tier 1 does NOT escalate — a lone blip is normal Part 135",
+      tier_1_cluster([{"aids_tier": 1, "event_date": "2026-01-01"},
+                      {"aids_tier": 1, "event_date": "2026-02-01"}], _NOW)[0], False)
+check("3 Tier 1 from 2011 does NOT escalate (window runs from today)",
+      tier_1_cluster([{"aids_tier": 1, "event_date": f"2011-0{m}-01"}
+                      for m in (1, 2, 3)], _NOW)[0], False)
+check("Tier 2 events do not count toward a Tier 1 cluster",
+      tier_1_cluster([{"aids_tier": 2, "event_date": "2026-01-01"}] * 3, _NOW)[0], False)
+
+print("\n§3.4 OEM ALIAS MAP — the serial-less fallback")
+from src.trustscore.attribution import makes_conflict  # noqa: E402
+for make, ours in (("CESSNA", "CE-402-C"), ("BEECH", "BE-1900-C"),
+                   ("SWRNGN", "SA-227-AC"), ("UROCOP", "EC135-T2+"),
+                   ("BOLKMS", "BK-117-B2"), ("GULSTM", "G-V-SP"),
+                   ("CNDAIR", "CL-600-2B16"), ("MTSBSI", "MU-2-B60")):
+    check(f"{make} vs {ours} is the same lineage — KEEP",
+          makes_conflict(make, ours), False)
+for make, ours in (("SWRNGN", "BHT-407-407"), ("CESSNA", "AGUSTA-A109-E"),
+                   ("PIPER", "CE-560-560XLS+"), ("BELL", "C-212-CC"),
+                   ("GULSTM", "BE-90-C90")):
+    check(f"{make} vs {ours} is a real conflict — DISCARD",
+          makes_conflict(make, ours), True)
+check("an unmapped make is KEPT, never discarded on ignorance",
+      makes_conflict("BOEING", "CE-402-C"), False)
+check("a blank make cannot conflict", makes_conflict(None, "CE-402-C"), False)
+
 print("\nSPEC TEST 3 — dedup by NTSB ID, with operator-code backfill")
 ntsb = {"event_id": "WPR22LA104", "tail_number": "N123AB",
         "event_date": "2022-04-11", "oper_code": None, "oper_cert_num": None}

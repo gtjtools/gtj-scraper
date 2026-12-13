@@ -32,6 +32,29 @@ GATE 2 — operator attribution. Did this happen on the CURRENT operator's
 certificate? A `PRIOR_OPERATOR` verdict does not discard the event; it routes
 it. The hull keeps the damage, the current certificate does not wear the blame.
 
+KNOWN GAPS, BOTH BLOCKED ON DATA WE CANNOT FETCH
+------------------------------------------------
+Two parts of the specification are deliberately NOT implemented. Recording
+them here so the next reader does not assume they are covered:
+
+  * §3.1 multi-aircraft `Vehicles[]` isolation. CAROL's case-list response
+    carries no Vehicles[] array at all — the live query returns only
+    event_id, date, injury counts and tail numbers — and the bulk avall.mdb
+    path already keys one row per AIRCRAFT rather than per event, so a
+    collision yields separate rows natively. This would matter only if we
+    switched to CAROL's per-case detail fetch.
+
+  * §3.2.6 shell-LLC transfer guard. Needs the prior registered owner from
+    DEREG.txt plus the operator's corporate addresses, to catch an operator
+    that crashes a tail and then transfers title to a related holding company
+    at the same HQ. registry.faa.gov returns HTTP 403, so DEREG.txt is not
+    fetchable. Current behaviour is the conservative direction — no false
+    exoneration — but a genuine same-address transfer is not detected.
+
+  * §3.2.5 D085 longitudinal history. gtj.fleet_snapshots exists but is not
+    consulted for a tail's onboarding date, so attribution falls back to the
+    certificate issue date. Implementable without new sources; simply not done.
+
 WHY SERIAL DECIDES AND CATEGORY ONLY BREAKS TIES
 ------------------------------------------------
 The specification lists the serial check and the aircraft-category check as
@@ -194,6 +217,101 @@ def categories_conflict(ntsb_category: Any, our_make_model: Any) -> bool:
     return False
 
 
+#: FAA AIDS manufacturer codes -> the token families our make_model uses.
+#:
+#: Built from the AIDS make vocabulary actually present on our fleet's events
+#: (389 distinct make/model/our-model combinations), NOT from the illustrative
+#: pairs in the specification. Two things make a naive map useless:
+#:
+#:   * AIDS TRUNCATES THE MAKE TO SIX CHARACTERS. 'SWRNGN' is Swearingen,
+#:     'GULSTM' Gulfstream, 'UROCOP' Eurocopter, 'BOLKMS' Bolkow-Messerschmitt,
+#:     'CNDAIR' Canadair, 'SKRSKY' Sikorsky. None of these is a word.
+#:   * OUR side stores a TYPE CODE, not a maker: 'CE-402-C', 'BE-1900-C',
+#:     'SA-227-AC', 'BHT-407-407'. So the comparison is maker-code against
+#:     type-code, and the shared token is the type prefix.
+#:
+#: Each entry maps an AIDS make to the prefixes our make_model may legitimately
+#: start with. Corporate successors are folded together deliberately, which is
+#: what the spec's CESSNA<->TEXTRON and HAWKER<->BEECHCRAFT<->RAYTHEON pairs
+#: are about: a 1979 Cessna and a 2015 Textron Aviation aircraft are the same
+#: lineage and must not read as a conflict.
+_OEM_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "CESSNA": ("CE", "CESSNA", "TEXTRON", "C"),
+    "BEECH":  ("BE", "BEECH", "RAYTHEON", "HAWKER", "TEXTRON", "B"),
+    "RAYTHN": ("BE", "BEECH", "RAYTHEON", "HAWKER"),
+    "HAWKER": ("BE", "BEECH", "RAYTHEON", "HAWKER", "HS", "DH"),
+    "PIPER":  ("PA", "PIPER"),
+    "LEAR":   ("LR", "LJ", "LEAR", "BD", "BOMBARDIER", "CL"),
+    "CNDAIR": ("CL", "CANADAIR", "BD", "BOMBARDIER", "CRJ"),
+    "GULSTM": ("G", "GV", "GIV", "GULFSTREAM", "GRUMMAN", "GA"),
+    "GRUMAV": ("G", "GULFSTREAM", "GRUMMAN"),
+    "SWRNGN": ("SA", "SW", "SWEARINGEN", "FAIRCHILD", "METRO"),
+    "FRCHLD": ("SA", "SW", "SWEARINGEN", "FAIRCHILD"),
+    "DHAV":   ("DHC", "DH", "DEHAVILLAND", "DE"),
+    "EMB":    ("EMB", "E", "ERJ", "EMBRAER"),
+    "BAG":    ("CE", "CESSNA", "BAG"),
+    "BELL":   ("BHT", "BELL", "B"),
+    "SNIAS":  ("AS", "SA", "SE", "AEROSPATIALE", "EUROCOPTER", "H"),
+    "UROCOP": ("EC", "AS", "EUROCOPTER", "AIRBUS", "H"),
+    "BOLKMS": ("BK", "BO", "MBB", "ECD"),
+    "SKRSKY": ("S", "SK", "SIKORSKY", "UH"),
+    "HUGHES": ("HU", "MD", "HUGHES", "369"),
+    "SAAB":   ("SAAB", "SF", "340"),
+    "CASA":   ("CASA", "C", "CN"),
+    "MTSBSI": ("MU", "MITSUBISHI", "MU2"),
+    "DOUG":   ("DC", "MD", "DOUGLAS"),
+    "BNORM":  ("BN", "PILATUS", "BRITTEN"),
+    "DORNER": ("DO", "DORNIER", "228", "328"),
+    "AMD":    ("DASSAULT", "FALCON", "DA", "MYSTERE"),
+    "ISRAEL": ("IAI", "WESTWIND", "ASTRA", "1124"),
+    "RKWELL": ("ROCKWELL", "NA", "SABRE", "690"),
+    "STBROS": ("STINSON", "SR"),
+    "BRAERO": ("BAE", "BA", "JETSTREAM", "HS"),
+    # Makes seen on our fleet's events but absent from the first pass. Each
+    # was returning False (kept) by the unknown-make rule, which is safe but
+    # leaves a real conflict undetected.
+    "PILATS": ("PC", "PILATUS"),
+    "AGUSTA": ("A1", "AW", "AGUSTA", "ASB"),
+    "ROBSIN": ("R22", "R44", "R66", "R-22", "R-44", "R-66", "ROBINSON"),
+    "STNSON": ("STINSON", "SR"),
+    "LKHEED": ("L", "LOCKHEED", "188", "382"),
+    "CVAC":   ("CV", "CONVAIR", "240", "340", "440"),
+    "AEROSP": ("AS", "SA", "ATR", "AEROSPATIALE"),
+    "JETAIR": ("JETSTREAM", "BAE", "HS"),
+}
+
+
+def makes_conflict(aids_make: Any, our_make_model: Any) -> bool:
+    """
+    True only when an AIDS make is IMPOSSIBLE for our aircraft.
+
+    The spec's §3.4 fallback, used when no serial is available on either side
+    — 1,329 of the 3,261 AIDS events on our fleet. Like categories_conflict,
+    this is deliberately ASYMMETRIC: it answers "is this provably a different
+    manufacturer", never "is this the same aircraft". Agreement is weak
+    evidence (421 of these events are Cessnas), a conflict is strong.
+
+    Unknown makes return False. The vocabulary was measured, not guessed, but
+    a make we have not seen must not discard a real accident — the same
+    reasoning that keeps category UNK from being a conflict.
+    """
+    make = _alnum_upper(aids_make)
+    ours = _alnum_upper(our_make_model)
+    if not make or not ours:
+        return False
+
+    allowed = _OEM_ALIASES.get(make)
+    if allowed is None:
+        return False
+
+    # A match is any allowed prefix appearing at the start of our type code,
+    # or anywhere in it for the spelled-out maker names ('AGUSTA-A109').
+    for token in allowed:
+        if ours.startswith(token) or token in ours:
+            return False
+    return True
+
+
 def _as_date(value: Any) -> Optional[date]:
     """Accept date, datetime or ISO string — the three shapes in play here."""
     if value is None:
@@ -253,6 +371,16 @@ def gate_airframe_identity(
             return False, (
                 f"aircraft category conflict: NTSB "
                 f"{event.get('aircraft_category')!r} vs registry "
+                f"{aircraft.get('make_model')!r}"
+            )
+        # Then the manufacturer, per §3.4. This is the only identity check
+        # available for the 1,329 AIDS events that carry no serial on either
+        # side, and it catches cases category cannot — AIDS 'SWRNGN'
+        # (Swearingen) recorded against a Bell 407 are both 'aircraft'.
+        if makes_conflict(event.get("aircraft_make"), aircraft.get("make_model")):
+            return False, (
+                f"manufacturer conflict: source "
+                f"{event.get('aircraft_make')!r} vs registry "
                 f"{aircraft.get('make_model')!r}"
             )
 

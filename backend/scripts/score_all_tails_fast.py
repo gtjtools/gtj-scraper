@@ -354,6 +354,7 @@ def load_tail_evidence(tails: List[str]) -> Dict[str, Dict[str, List]]:
                 # make/model alone would have let through.
                 {"serial_number": aids_event.get("serial_number"),
                  "aircraft_category": aids_event.get("aircraft_type"),
+                 "aircraft_make": aids_event.get("aircraft_make"),
                  "event_date": aids_event.get("event_date")},
                 {"serial_number": aids_event.get("registry_serial"),
                  "make_model": aids_event.get("registry_make_model"),
@@ -658,6 +659,7 @@ def load_fleet_events(
                 # make/model alone would have let through.
                 {"serial_number": aids_event.get("serial_number"),
                  "aircraft_category": aids_event.get("aircraft_type"),
+                 "aircraft_make": aids_event.get("aircraft_make"),
                  "event_date": aids_event.get("event_date")},
                 {"serial_number": aids_event.get("registry_serial"),
                  "make_model": aids_event.get("registry_make_model"),

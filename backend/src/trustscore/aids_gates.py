@@ -34,7 +34,7 @@ scoring below.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # ─── Gate 2: canonical deduplication ──────────────────────────────────────────
@@ -424,6 +424,48 @@ def trips_circuit_breaker(event: Dict[str, Any]) -> bool:
     if (event.get("fatalities_count") or 0) > 0:
         return True
     return str(event.get("aircraft_damage") or "").upper() == DAMAGE_DESTROYED
+
+
+#: A Tier 1 cluster escalates the flag; a lone Tier 1 never does.
+#:
+#: §4.2: "Tier 1 events must NEVER trigger a YELLOW flag on a single isolated
+#: event (escalate to YELLOW only on a tight cluster of 3+ Tier 1 events within
+#: 24 months)." A blown tyre is normal in active Part 135 flying; three inside
+#: two years is a pattern.
+TIER_1_CLUSTER_COUNT = 3
+TIER_1_CLUSTER_MONTHS = 24
+
+
+def tier_1_cluster(
+    events: Sequence[Dict[str, Any]],
+    now: Optional[date] = None,
+) -> Tuple[bool, int]:
+    """
+    Does a Tier 1 cluster exist? Returns (escalate, count_in_window).
+
+    Counts Tier 1 events dated within TIER_1_CLUSTER_MONTHS of `now`, and
+    escalates only at TIER_1_CLUSTER_COUNT or more.
+
+    The window is measured from TODAY rather than from the newest event on
+    record. Three blown tyres in 2011 are not a current pattern, and anchoring
+    to the newest event would make any historical cluster escalate forever —
+    the opposite of what time decay is for.
+
+    Returns (False, n) when n is below the threshold, so a caller can report
+    the count without escalating.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc).date()
+    cutoff = now - timedelta(days=int(TIER_1_CLUSTER_MONTHS * 30.44))
+
+    count = 0
+    for event in events:
+        if event.get("aids_tier") != 1:
+            continue
+        when = _as_date(event.get("event_date"))
+        if when is not None and when >= cutoff:
+            count += 1
+    return count >= TIER_1_CLUSTER_COUNT, count
 
 
 def apply_tier_1_cap(points_by_tier: Dict[int, float]) -> float:
