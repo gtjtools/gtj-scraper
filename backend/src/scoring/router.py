@@ -845,6 +845,95 @@ async def full_scoring_flow(
             # )
             # ─────────────────────────────────────────────────────────────────
 
+            # ─── FAA AIDS (§2-4 of the Operator Score Bot spec) ──────────────
+            #
+            # AIDS records events BELOW the NTSB accident threshold — blown
+            # tyres, ramp strikes, gear collapses — so most of this is net-new
+            # evidence rather than a second copy of the CAROL result.
+            #
+            # Placed HERE, not beside the CAROL assembly above, because Gate 3
+            # needs `certificate_designator`, which is only resolved from
+            # gtj.operators at the ARGUS/Wyvern lookup a few lines up.
+            #
+            # Gate 2 runs FIRST and is not optional: an accident serious enough
+            # for the NTSB is also logged by the FAA, and 21,632 of our 55,278
+            # AIDS rows carry an NTSB cross-reference. Scoring both copies
+            # would charge the operator twice for one event.
+            #
+            # NOTE ON GATE 1: it is deliberately NOT applied to this path. The
+            # recycled-N-number failure comes from joining an accident to a
+            # fleet BY TAIL; the CAROL query here matches on
+            # AviationOperation.OperatorName, and AIDS rows are reached by the
+            # operator's own certificate designator. Neither can pick up
+            # another operator's airframe, so there is no identity to verify —
+            # and CAROL's case-list response carries no serial, make or
+            # category to verify against in any case.
+            aids_merged = aids_scored = aids_tier0 = aids_prior = 0
+            try:
+                from src.trustscore import aids_gates, attribution
+
+                # Resolve the operator id here rather than reusing
+                # `cached_operator_id`: that name is assigned INSIDE the
+                # CAROL-failure except block, so on the normal path — the one
+                # this code mostly runs on — it does not exist at all and
+                # referencing it raises NameError. resolve_operator_id is a
+                # single indexed lookup and returns None on an ambiguous name.
+                aids_operator_id = adapter_v5.resolve_operator_id(operator_name)
+                aids_rows = (
+                    aids_gates.load_aids_for_operators([str(aids_operator_id)])
+                    if aids_operator_id else {}
+                )
+                aids_events = next(iter(aids_rows.values()), [])
+
+                if aids_events:
+                    fleet_events, net_new, aids_merged = (
+                        aids_gates.reconcile_with_ntsb(aids_events, fleet_events)
+                    )
+
+                    for aids_event in net_new:
+                        status, basis = attribution.gate_operator_attribution(
+                            {"oper_cert_num": None,
+                             "oper_code": aids_event.get("aids_operator_code"),
+                             "event_date": aids_event.get("event_date")},
+                            {"certificate_number": certificate_designator,
+                             "certificate_issue_date": None},
+                        )
+                        # A proven prior-operator event contributes 0.0 to the
+                        # certificate and is stripped from the payload. The
+                        # airframe still carries it — see the tail pass.
+                        if status not in attribution.OPERATOR_SCOREABLE:
+                            aids_prior += 1
+                            continue
+
+                        points, tier, reason = aids_gates.aids_event_points(
+                            aids_event, for_hull=False, attribution_status=status,
+                        )
+                        # Tier 0 is normal operations or an act of God. It
+                        # contributes nothing AND is omitted entirely, so it can
+                        # never degrade Primary Flight Safety from GREEN.
+                        if tier == 0 or points <= 0.0:
+                            aids_tier0 += 1
+                            continue
+
+                        aids_scored += 1
+                        fleet_events.append({
+                            **aids_event,
+                            "severity": points,
+                            "aids_tier": tier,
+                            "aids_tier_reason": reason,
+                            "attribution_status": status,
+                            "attribution_basis": basis,
+                        })
+
+                    print(f"  ✓ FAA AIDS: {aids_merged} merged with a CAROL "
+                          f"record, {aids_scored} net-new scored, "
+                          f"{aids_tier0} Tier 0 exempt, {aids_prior} prior-operator")
+            except Exception as exc:
+                # A missing AIDS table or a bad row must not fail the score.
+                # The register is supplementary; CAROL and FAA enforcement
+                # remain the primary safety inputs.
+                print(f"  ⚠️  FAA AIDS lookup failed, continuing without it: {exc}")
+
             # Algorithm v5.0 (TrustScore Algorithm v5.0.docx).
             operator_v5 = adapter_v5.build_operator_data(
                 operator_name=operator_name,

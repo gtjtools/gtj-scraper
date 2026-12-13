@@ -344,7 +344,20 @@ def gate_operator_attribution(
         event: NTSB row — oper_cert_num, oper_code, event_date.
         operator: current operator — certificate_number, certificate_issue_date.
     """
-    target = _designator(operator.get("certificate_number"))
+    # OUR certificate_number is the FULL certificate, not the designator:
+    # gtj.operators stores 'QMLA253U' / 'GLRA358E', while both the NTSB and
+    # AIDS record only the leading 4-character designator ('QMLA', 'GLRA').
+    #
+    # This was _designator(), which requires exactly 4 characters and so
+    # returned '' for every real operator we hold. With an empty target the
+    # function skipped all four comparisons and fell through to
+    # CURRENT_OPERATOR_ASSUMED — so Gate 3 never excluded anything. Measured on
+    # Air Methods: 57 AIDS events under certificate AMWA and dozens more under
+    # other certificates all scored as its own.
+    #
+    # _cert_prefix takes the leading 4 alphanumerics and rejects prose, which
+    # is exactly the normalisation the specs' LEFT(...,4) describes.
+    target = _cert_prefix(operator.get("certificate_number"))
     cert_prefix = _cert_prefix(event.get("oper_cert_num"))
     oper_code = _designator(event.get("oper_code"))
 

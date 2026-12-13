@@ -115,6 +115,26 @@ ok,_ = gate_airframe_identity({"serial_number":"271","event_date":"2009-01-01"},
                               {"serial_number":"271","make_model":"LJ","mfr_year":2016})
 check("serial AGREES but year differs -> KEEP (serial wins)", ok, True)
 
+print("\nREGRESSION — our certificate_number is the FULL certificate")
+# gtj.operators stores 'QMLA253U'; NTSB and AIDS store the 4-char designator
+# 'QMLA'. Comparing those directly made `target` empty, which skipped every
+# comparison and returned ASSUMED for everything — Gate 3 was inert for every
+# operator in the database.
+FULL = "QMLA253U"
+for code, want in (("QMLA", CURRENT_OPERATOR_VERIFIED),
+                   ("AMWA", PRIOR_OPERATOR),
+                   ("ZZZZ", PRIOR_OPERATOR),
+                   (None, CURRENT_OPERATOR_ASSUMED),
+                   ("AMW", CURRENT_OPERATOR_ASSUMED)):
+    status, _ = gate_operator_attribution(
+        {"oper_cert_num": None, "oper_code": code, "event_date": "2015-01-01"},
+        {"certificate_number": FULL, "certificate_issue_date": None})
+    check(f"full cert {FULL} vs oper_code {code!r}", status, want)
+status, _ = gate_operator_attribution(
+    {"oper_cert_num": "AMWA304A", "oper_code": None, "event_date": "2015-01-01"},
+    {"certificate_number": FULL, "certificate_issue_date": None})
+check("full cert vs a different full oper_cert_num -> PRIOR", status, PRIOR_OPERATOR)
+
 print("\nPayload plumbing — status must reach the narrative")
 from src.trustscore.calculator_v5 import RiskEvent
 from src.trustscore.narrative_v5 import _describe_events
