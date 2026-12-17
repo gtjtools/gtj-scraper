@@ -15,9 +15,24 @@ class LLMProvider(Enum):
     OPENROUTER = "openrouter"
 
 
-# Same model gtj-backend/src/llm/service.py uses for flight-time / arrival-time.
-# Model is chosen in code (not OPENROUTER_MODEL env), matching backend.
-OPENROUTER_DEFAULT_MODEL = "google/gemini-2.5-flash"
+# Chosen in code rather than from OPENROUTER_MODEL, matching gtj-backend.
+#
+# OPENROUTER RETIRES MODEL IDS, AND THAT FAILS SILENTLY HERE.
+# This was "google/gemini-2.5-flash", which OpenRouter stopped serving: every
+# call returned HTTP 404 "no provider serves this model anymore". The §9
+# narrative path catches any exception and returns None by design, so scores
+# kept saving with no narrative attached and nothing in the output said why.
+# Measured: the last narrative in gtj.trust_scores was written 2026-12-01, and
+# every row scored after that has none — roughly two weeks of silent loss.
+#
+# `.env` also carried a dead OPENROUTER_MODEL ("anthropic/claude-3.5-sonnet",
+# likewise 404) but that value is not read here, so changing it alone fixes
+# nothing. Verified against the live /models endpoint on 2026-12-17.
+#
+# When this 404s again — it will — check the available ids with:
+#   curl -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+#        https://openrouter.ai/api/v1/models | jq -r '.data[].id'
+OPENROUTER_DEFAULT_MODEL = "anthropic/claude-sonnet-5.5"
 
 
 class LLMClient:
@@ -197,7 +212,9 @@ class LLMClient:
         """
         try:
             response = await self.client.messages.create(
-                model="claude-3-5-sonnet-20241022",  # Latest Claude model
+                # Retired snapshot ids fail the same way the OpenRouter ones
+                # did. Kept in step with OPENROUTER_DEFAULT_MODEL above.
+                model="claude-sonnet-4-5-20250929",
                 max_tokens=1024,
                 temperature=0.3,  # Lower temperature for more consistent scoring
                 system="You are a financial and legal risk analyst. Provide only a single integer score between 0 and 40.",
@@ -292,7 +309,7 @@ class LLMClient:
         """Get text completion from Anthropic"""
         try:
             response = await self.client.messages.create(
-                model="claude-3-5-sonnet-20241022",
+                model="claude-sonnet-4-5-20250929",
                 max_tokens=500,
                 temperature=0.7,
                 messages=[
